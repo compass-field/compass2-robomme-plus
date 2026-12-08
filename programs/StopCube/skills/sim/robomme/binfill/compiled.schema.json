@@ -1,0 +1,7 @@
+{"type": "object", "additionalProperties": false,
+ "required": ["counts", "bin", "bin_hole", "button", "cubes", "notes"],
+ "properties": {
+  "counts": {"type": "object", "additionalProperties": false, "required": ["red", "green", "blue"],
+             "properties": {"red": {"type": "integer"}, "green": {"type": "integer"}, "blue": {"type": "integer"}}},
+  "bin": {"type": "integer"}, "bin_hole": {"type": "integer"}, "button": {"type": "integer"},
+  "cubes": {"type": "array", "items": {"type": "integer"}}, "notes": {"type": "string"}}}

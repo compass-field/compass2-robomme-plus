@@ -1,0 +1,6 @@
+{"type": "object", "additionalProperties": false, "required": ["counts", "notes"],
+ "properties": {"counts": {"type": "array", "items": {"type": "object", "additionalProperties": false,
+                                                      "required": ["colour", "count"],
+                                                      "properties": {"colour": {"type": "string"},
+                                                                     "count": {"type": "integer"}}}},
+                "notes": {"type": "string"}}}

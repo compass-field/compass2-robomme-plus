@@ -1,0 +1,2 @@
+{"type": "object", "additionalProperties": false, "required": ["targets", "notes"],
+ "properties": {"targets": {"type": "array", "items": {"type": "integer"}}, "notes": {"type": "string"}}}

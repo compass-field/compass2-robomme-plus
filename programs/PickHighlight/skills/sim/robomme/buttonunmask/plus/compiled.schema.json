@@ -1,0 +1,7 @@
+{"type": "object", "additionalProperties": false,
+ "required": ["button", "targets", "notes"],
+ "properties": {"button": {"type": "integer"},
+  "targets": {"type": "array", "items": {"type": "object", "additionalProperties": false,
+                                          "required": ["colour", "all"],
+                                          "properties": {"colour": {"type": "string"}, "all": {"type": "boolean"}}}},
+  "notes": {"type": "string"}}}

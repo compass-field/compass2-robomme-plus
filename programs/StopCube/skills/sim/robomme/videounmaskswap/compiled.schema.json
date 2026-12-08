@@ -1,0 +1,5 @@
+{"type": "object", "additionalProperties": false,
+ "required": ["targets", "non_targets", "tracker_agrees", "notes"],
+ "properties": {"targets": {"type": "array", "items": {"type": "integer"}},
+  "non_targets": {"type": "array", "items": {"type": "integer"}},
+  "tracker_agrees": {"type": "boolean"}, "notes": {"type": "string"}}}

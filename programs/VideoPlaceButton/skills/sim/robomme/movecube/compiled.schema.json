@@ -1,0 +1,5 @@
+{"type": "object", "additionalProperties": false,
+ "required": ["manner", "cube", "peg", "target", "tool_agrees", "notes"],
+ "properties": {"manner": {"type": "string", "enum": ["grasp_putdown", "gripper_push", "peg_push"]},
+  "cube": {"type": "integer"}, "peg": {"type": "integer"}, "target": {"type": "integer"},
+  "tool_agrees": {"type": "boolean"}, "notes": {"type": "string"}}}

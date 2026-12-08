@@ -1,0 +1,109 @@
+---
+name: video-unmask
+description: Compile a task field for RoboMME VideoUnmask (after a demonstration in which the containers are lifted away and dropped back over the cubes, lift the container hiding the named cube, two in order in hard episodes) from the demonstration and the reset frame, producing one compiled.json per layout that the frozen pi0.5 policy runs under.
+---
+
+# VideoUnmask
+
+**Capability focus:** Memory of a demonstration. Which identical container hides which cube is visible only
+in the demonstration delivered at reset; compilation binds each named cube to a container region of the reset
+frame once, and the field carries that binding through control.
+**Task module:** `sim/robomme/tasks/videounmask.py` (`VideoUnmaskField` with option `ladder`, which builds
+`VideoUnmaskLadderField`)  ·  **Benchmark source:** `robomme_env/VideoUnmask.py`
+
+## Task Contract
+- Instruction: "watch the video carefully, then pick up the container hiding the <c1> cube", with two targets
+  followed by ", finally pick up another container hiding the <c2> cube".
+- Scene: identical white containers (3 easy, 5 medium; hard asks for 15, as many as placement fits); a red, a
+  green and a blue cube stand under the first three, the others hide nothing. Easy and medium: one target;
+  hard: two.
+- Demonstration, delivered at reset before the first action (64 steps): the containers are away for frames
+  0-31 and the cubes are visible; at frame 32 every container comes straight down on its own place. Control
+  starts from the last frame of the demonstration.
+- Success: the target container's centre rises above z = 0.15 m (no grasp check); with two targets, the first
+  is then put down (centre at most 0.07 m high, not grasped, gripper above z = 0.05 m) and the second lifted.
+- Failure: lifting any other container. All containers are look-alike objects. Nothing new appears during
+  control.
+
+## Where Field Guidance Happens (Stage-by-Stage Control Map)
+All stages: target tolerance $\Sigma_k$ = 6 cm; $W_k$ is a vertical cylinder of radius 6 cm around the stage
+goal, up to z = 0.45 m; a container bump covers the container footprint (median half extent of the compiled
+containers, clipped to 2-3.5 cm) plus a 2 cm margin, up to 7 cm above its top; corrections detour at z = 0.26 m.
+
+| Stage | Field Active & Terms in $V_z$ | Policy Workspace $W_k$ | Stage Prompt $\ell_k$ | Transition Predicate $E_k$ & Ledger Update |
+| --- | --- | --- | --- | --- |
+| `pick` (target $i$) | **ON** — target potential 5 cm above the top of target container $i$; $\mathcal{N}_z$ = every non-target container, later targets and the places where earlier targets were put down; gripper term: a close command with the tip below 0.11 m and more than 5 cm (xy) from the target becomes open | Around the pre-grasp goal, guard 0.5; the policy grasps and lifts inside | "watch the video carefully, then pick up the container hiding the <colour $i$> cube" | Gripper commanded closed with finger opening 0.006-0.034 m for 5 steps: grasp recorded with who closed. A rise of 0.12 m above the grasp height: `lifts_by` + who → `putdown` (first of two targets); for the last target the evaluator's lift completes the task |
+| `putdown` (target $i$) | **ON** — target potential above the place container $i$ came from, at the grasp height + 0.12 m; $\mathcal{N}_z$ as in `pick`; gripper term: an open command more than 6 cm (xy) from the place becomes closed | Around the carry goal; the policy lowers and releases inside | Instruction | Gripper commanded open with finger > 0.036 m: `releases_by` + who, the release position becomes a bump; $i \to i + 1$, → `pick` |
+
+Ledger $m$: target index, grasps (closed by the policy, by the policy at the grasp pose, or by the field),
+`lifts_by`, `releases_by`, ladder level, empty closures, grasp height and highest rise.
+
+Recovery stages (field primitives):
+- **Pick retry ladder** (gripper holding nothing). An attempt is two departures from $W_k$ without a grasp (a
+  chunk rejected as leaving $W_k$, or for a potential increase right after leaving it), an empty closure
+  (fingers shut to 6 mm or less, counted as two departures), or 100 steps inside $W_k$ with the gripper open.
+  Level 1: the field brings the open gripper above the target and down to the grasp pose (tip z = 0.064 m) and
+  hands over; the policy closes. From then on one departure, an empty closure or the hover limit is an
+  attempt: under **COMPASS (fixed $W_k$)** it repeats level 1; under **COMPASS (adaptive $W_k$)** it empties
+  $W_k$: the field's target and gripper terms close at the grasp pose and lift 14 cm.
+- **Lift of a held container:** held for 80 steps without the 0.12 m rise, the field lifts what the policy
+  holds to 0.14 m above the grasp height (moving a carried object).
+- **Put-down release:** after 64 steps holding inside the put-down $W_k$, the field lowers the container to the
+  grasp height + 8 mm, opens for 6 steps and rises 10 cm.
+
+## Compilation Pipeline (Once per Layout, Before Control)
+1. **Layout dump** (`prepare.sh`): last reset frame `front.png`, front depth, region table `regions.json` /
+   `regions.txt`, `overlay.png` (enlarged 4x, numbered regions), `meta.json`, the demonstration `demo.npz`
+   (front RGB-D) and `demo_sheet.png` (sampled frames labelled with their index) in
+   `$O/resets/VideoUnmask/ep<i>/`.
+2. **Evidence tool** (`tools/videounmask/prepare_extra.py` → `cube_map.py`, demonstration RGB-D and calibration
+   only): in every demonstration frame, red, green and blue raised regions with a top at 0.02-0.055 m are
+   cubes; the median world xy of each colour is matched to the nearest container region of the reset frame
+   (raised, top above 0.06 m), with the next nearest and both distances. Writes `cube_map.txt`,
+   `cube_map.json` and `cube_sheet.png` (a demonstration frame with the cubes ringed | the reset frame with
+   region ids and rings where the cubes stood).
+3. **Model decision** (`compile_prompt.md`, schema `compiled.schema.json`, extra inputs in `compile.json`:
+   `demo_sheet.png`, `cube_sheet.png`, `cube_map.txt`) → `compiled.json`:
+
+   | Field | Meaning |
+   | --- | --- |
+   | `targets` | container regions to lift, in instruction order: targets of `pick` |
+   | `non_targets` | every other container region: $\mathcal{N}_z$ |
+   | `tool_agrees` | whether the model's own reading of the images gives the same targets as the tool |
+   | `notes` | one sentence on anything doubtful; not read by the field |
+4. **Cross-check** (`tools/videounmask/crosscheck.py`): ids exist; the number of targets equals the number of
+   cubes the instruction names; no region listed twice or as both target and non-target; every container
+   region is classified; the targets equal the tool's nearest containers when the tool placed every named
+   cube within 3 cm of one. A disputed layout gets one second call that sees the disagreement; its answer is
+   used and the first is kept as `compiled_first.json`.
+5. **Layout verification at run time** (`run.py`): the regions are detected again in the reset frame; a
+   different region count or a centre moved by more than 5 mm stops the episode before control.
+
+## Deliverable Format
+Files: `skills/sim/robomme/videounmask/`: `compile_prompt.md`, `compiled.schema.json`, `compile.json`,
+`opts.json`; `sim/robomme/tools/videounmask/`: `prepare_extra.py`, `cube_map.py` (evidence tool),
+`crosscheck.py`, `actors.py` (run summary: statuses, field primitives, who grasped, lifted and released).
+```
+cd sim/robomme
+source paths.sh                                     # $O runs root, $PY interpreter
+bash prepare.sh VideoUnmask 0-49                    # layout dumps + cube positions into $O/resets/VideoUnmask/ep<i>/
+bash compile_task.sh VideoUnmask 0-49               # one model decision per layout, cross-check, second call on a dispute
+bash arm.sh VideoUnmask 0-49 <arm> <out>            # arm: policy | language | waypoint | strict | contact
+python3 tools/videounmask/actors.py $O/<out>
+```
+`strict` runs **COMPASS (fixed $W_k$)** (the policy makes every contact), `contact` runs **COMPASS (adaptive $W_k$)**.
+
+| Option | Delivered | Meaning |
+| --- | --- | --- |
+| `ladder` | true | the stage set of this map (`VideoUnmaskLadderField`); false gives the VideoUnmaskSwap stage set |
+| `stage_prompts` | true (default) | one single-container prompt per target; false uses the instruction in every stage |
+| `hover_max`, `lift` | 100, 0.12 (defaults) | steps inside $W_k$ with the gripper open that count as an attempt; rise that counts as a lift |
+
+## Notes
+- Requires the demonstration in the reset observation (front RGB-D frames); the evidence tool runs only on
+  layouts whose dump has `demo.npz`.
+- `tasks/videounmask.py` also serves VideoUnmaskSwap and the pick stages of ButtonUnmaskSwap; their options
+  leave `ladder` off.
+- No perception runs during control: the targets are fixed at compile time and followed through the ledger.
+- The same `opts.json` serves both COMPASS settings; `arm.sh` sets `COMPASS_FIELD_CONTACT`, which decides
+  whether the field closes the gripper itself at the top of the ladder.

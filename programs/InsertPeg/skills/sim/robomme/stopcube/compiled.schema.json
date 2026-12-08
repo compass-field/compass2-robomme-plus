@@ -1,0 +1,4 @@
+{"type": "object", "additionalProperties": false,
+ "required": ["button", "cube", "target", "visit", "notes"],
+ "properties": {"button": {"type": "integer"}, "cube": {"type": "integer"}, "target": {"type": "integer"},
+  "visit": {"type": "integer"}, "notes": {"type": "string"}}}

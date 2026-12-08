@@ -1,0 +1,9 @@
+# Core Python packages required by the frozen COMPASS2 task programs (--policy-python).
+# Install inside the RoboMME evaluation environment (Python 3.11) alongside mani_skill==3.0.0b21,
+# mplib, sapien, robomme (from RoboMME/robomme_benchmark), and openpi-client (from robomme_policy_learning).
+numpy>=1.26,<3
+scipy>=1.11
+Pillow>=10.0
+imageio>=2.31
+imageio-ffmpeg>=0.4.9
+h5py>=3.10

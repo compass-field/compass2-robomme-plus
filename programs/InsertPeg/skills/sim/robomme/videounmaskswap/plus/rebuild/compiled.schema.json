@@ -1,0 +1,2 @@
+{"type": "object", "additionalProperties": false, "required": ["letter", "confident", "notes"],
+ "properties": {"letter": {"type": "string"}, "confident": {"type": "boolean"}, "notes": {"type": "string"}}}

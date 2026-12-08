@@ -1,0 +1,9 @@
+{"type": "object", "additionalProperties": false,
+ "required": ["cube", "other_cubes", "placement_order", "ordinal", "target", "other_targets", "tracker_agrees", "notes"],
+ "properties": {"cube": {"type": "integer"},
+  "other_cubes": {"type": "array", "items": {"type": "integer"}},
+  "placement_order": {"type": "array", "items": {"type": "integer"}},
+  "ordinal": {"type": "integer"},
+  "target": {"type": "integer"},
+  "other_targets": {"type": "array", "items": {"type": "integer"}},
+  "tracker_agrees": {"type": "boolean"}, "notes": {"type": "string"}}}

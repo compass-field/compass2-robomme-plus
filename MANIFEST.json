@@ -1,0 +1,412 @@
+{
+ "description": "Frozen COMPASS2 task programs; tree = git tree id of the tag = tree id of programs/<Task>",
+ "tasks": {
+  "BinFill": {
+   "abbr": "bf",
+   "tag": "bf-plus-v2",
+   "commit": "2b712e27d7092c7c3bcbcf0e02dcfa289e8ba8aa",
+   "tree": "0981c0edb9d5e5a51e3917069664aa88bfd7d435",
+   "runner": "plus_run_bf.py",
+   "files": 316,
+   "pre_redaction_tree": "7c450c8093f0f22c241bc373081d9b0c19569a2a"
+  },
+  "ButtonUnmask": {
+   "abbr": "bu",
+   "tag": "bu-plus-final",
+   "commit": "9c1f334c096932f4bd9c0df059329141551540c0",
+   "tree": "d67c9c6ce14072a8edb43b6d1bffa4e9a00c4965",
+   "runner": "plus_run_bu.py",
+   "files": 235,
+   "pre_redaction_tree": "a239ba2cea4c1a3c82ef0fdcd09f8f7601519770"
+  },
+  "ButtonUnmaskSwap": {
+   "abbr": "bus",
+   "tag": "bus-plus-final",
+   "commit": "79e38d110996fb41c30289d8d9420e8943592ed4",
+   "tree": "132c3ada06f5d5bb5fc790a798f6dc7d13b374aa",
+   "runner": "plus_run_bus.py",
+   "files": 224,
+   "pre_redaction_tree": "965272776dd1b4f4bbfb2fc2fa99f3e8d7e05e4a"
+  },
+  "InsertPeg": {
+   "abbr": "ip",
+   "tag": "ip-plus-v2",
+   "commit": "bcc0e1d2920dc90965419c4a4f4ca8412be97f2e",
+   "tree": "925f8a6e8babc5b5a70a6b2f1cc7906c6f15d591",
+   "runner": "plus_run_ip.py",
+   "files": 317,
+   "pre_redaction_tree": "4c4a1c043d4db39331a60f6e346408d722b4f142"
+  },
+  "MoveCube": {
+   "abbr": "mc",
+   "tag": "mc-plus-final",
+   "commit": "c8756cc68f53f3664a16037a7f6ea920a23b47ea",
+   "tree": "18df4ad24baa46570416bb7c8e759843fbd2d2ed",
+   "runner": "plus_run_mc.py",
+   "files": 226,
+   "pre_redaction_tree": "77d28ef205bc2c294b498b17ea71833996ffd9df"
+  },
+  "PatternLock": {
+   "abbr": "pl",
+   "tag": "pl-plus-final",
+   "commit": "4fe832d7c6ee538439cf9b094338ad8ce214197e",
+   "tree": "9acba7c136fe0245f2695db98f8a7898f7fbb643",
+   "runner": "plus_run_pl.py",
+   "files": 309,
+   "pre_redaction_tree": "fd6c5157af51a50804750dec22c8a79e8aed8785"
+  },
+  "PickHighlight": {
+   "abbr": "ph",
+   "tag": "ph-plus-final",
+   "commit": "3350b5464d5444ebc6a45beff5fab2636c669c35",
+   "tree": "38e3fb64a02b1bbabb48fb097202612274661cf7",
+   "runner": "plus_run_ph.py",
+   "files": 247,
+   "pre_redaction_tree": "be01a2b12de8ea835895233eca3af4521d03afa2"
+  },
+  "PickXtimes": {
+   "abbr": "px",
+   "tag": "px-plus-final",
+   "commit": "08e17c844161b2fb037a085f41a4c2ee61ab26f4",
+   "tree": "970ead9977be60191cb68a1acf974f1f2d6677d2",
+   "runner": "plus_run_px.py",
+   "files": 282,
+   "pre_redaction_tree": "431e9c2285b960e3e1c39646d1e5e7b34541b4fa"
+  },
+  "RouteStick": {
+   "abbr": "rs",
+   "tag": "rs-plus-final",
+   "commit": "7a6fd582b308ddc52d6d8db3f60ca5d1146a75e4",
+   "tree": "142c7eccdd0a8323d1a391239f4ba53fafd8a749",
+   "runner": "plus_run_rs.py",
+   "files": 314,
+   "pre_redaction_tree": "3dcee7cb8daa2262debbf622537d55c19133fda0"
+  },
+  "StopCube": {
+   "abbr": "sc",
+   "tag": "sc-plus-final",
+   "commit": "921b36a8c61f54a6222dbd79524aa0caab46e2b3",
+   "tree": "55c7e38c92606558d2d8f5edda625d32fd99d710",
+   "runner": "plus_run_sc.py",
+   "files": 301,
+   "pre_redaction_tree": "758996778ec9144b568e1060ab1b783fd4687036"
+  },
+  "SwingXtimes": {
+   "abbr": "sx",
+   "tag": "sx-plus-final",
+   "commit": "d1b12c88558fbbb256b88b113b0e01f83591407e",
+   "tree": "0ae93e82023b4e34887a7217e93754ff720618f8",
+   "runner": "plus_run_sx.py",
+   "files": 295,
+   "pre_redaction_tree": "496488cca86dacca9334455beeaf690cad624771"
+  },
+  "VideoPlaceButton": {
+   "abbr": "vpb",
+   "tag": "vpb-plus-v3",
+   "commit": "e736e8bd23de3c174640868462a1ba12021aee09",
+   "tree": "f210659b101c8a8a84e8c2fb782ccee892310d61",
+   "runner": "plus_run.py",
+   "files": 203,
+   "pre_redaction_tree": "2cfabf1eb82c27801b6d777fc4f62cfd218e9bc1"
+  },
+  "VideoPlaceOrder": {
+   "abbr": "vpo",
+   "tag": "vpo-plus-final",
+   "commit": "428ef6acede911af7c6fde01162a6843da380a3c",
+   "tree": "ae827a33b2be64670690ef061dcfc5b29eae5228",
+   "runner": "plus_run_vpo.py",
+   "files": 215,
+   "pre_redaction_tree": "288d30402d94dcbe70a89c584be2a57ce9034ca6"
+  },
+  "VideoRepick": {
+   "abbr": "vr",
+   "tag": "vr-plus-v3",
+   "commit": "9d5fe0050406f62bddd8a3df4ebe860423a69eb8",
+   "tree": "d3a8ee2ae316a732d29f1cd35fc345a0b5918994",
+   "runner": "plus_run_vr.py",
+   "files": 317,
+   "pre_redaction_tree": "b20b75b0aa4806b84398b322d9cc5e11b2ac770b"
+  },
+  "VideoUnmask": {
+   "abbr": "vu",
+   "tag": "vu-plus-v3",
+   "commit": "6179d030de99664c023fb2e0cd78b17eff89dc7e",
+   "tree": "301c58ea45cb8cade712b87aef76cd87a6d05258",
+   "runner": "plus_run_vu.py",
+   "files": 317,
+   "pre_redaction_tree": "a891bc65b4be2adec81473b499bd01941733c2e1"
+  },
+  "VideoUnmaskSwap": {
+   "abbr": "vus",
+   "tag": "vus-plus-v3",
+   "commit": "9ff9cba3759b50713f6bc2cdbc26789279e7308e",
+   "tree": "dc799304c3c45a069a2d0421a283f70bbfd56326",
+   "runner": "plus_run_vus.py",
+   "files": 316,
+   "pre_redaction_tree": "d9f74b967ae86882784968edfa35b840fbdca073"
+  }
+ },
+ "sim_client": {
+  "plus_sim.py": "c742280e84a4eb515ec3989f00c713d2e0241c13",
+  "wire.py": "c519d86ea9608d84a9e34701cc481e72a57084d0"
+ },
+ "core_variants": {
+  "sim/robomme/compile_codex.py": {
+   "8572d55cc4": [
+    "BinFill",
+    "ButtonUnmask",
+    "ButtonUnmaskSwap",
+    "InsertPeg",
+    "MoveCube",
+    "PatternLock",
+    "PickHighlight",
+    "PickXtimes",
+    "RouteStick",
+    "StopCube",
+    "SwingXtimes",
+    "VideoPlaceButton",
+    "VideoPlaceOrder",
+    "VideoRepick",
+    "VideoUnmask",
+    "VideoUnmaskSwap"
+   ]
+  },
+  "sim/robomme/dump_reset.py": {
+   "f2d0aad8a8": [
+    "BinFill",
+    "ButtonUnmask",
+    "ButtonUnmaskSwap",
+    "InsertPeg",
+    "MoveCube",
+    "PatternLock",
+    "PickHighlight",
+    "PickXtimes",
+    "RouteStick",
+    "StopCube",
+    "SwingXtimes",
+    "VideoPlaceButton",
+    "VideoPlaceOrder",
+    "VideoRepick",
+    "VideoUnmask",
+    "VideoUnmaskSwap"
+   ]
+  },
+  "sim/robomme/field.py": {
+   "c9d5fd30b2": [
+    "BinFill",
+    "ButtonUnmask",
+    "ButtonUnmaskSwap",
+    "InsertPeg",
+    "PatternLock",
+    "PickHighlight",
+    "PickXtimes",
+    "RouteStick",
+    "StopCube",
+    "SwingXtimes",
+    "VideoPlaceButton",
+    "VideoPlaceOrder",
+    "VideoRepick",
+    "VideoUnmask",
+    "VideoUnmaskSwap"
+   ],
+   "e24a6d244b": [
+    "MoveCube"
+   ]
+  },
+  "sim/robomme/frames.py": {
+   "6e80578d02": [
+    "BinFill",
+    "ButtonUnmask",
+    "ButtonUnmaskSwap",
+    "InsertPeg",
+    "MoveCube",
+    "PatternLock",
+    "PickHighlight",
+    "PickXtimes",
+    "RouteStick",
+    "StopCube",
+    "SwingXtimes",
+    "VideoPlaceButton",
+    "VideoPlaceOrder",
+    "VideoRepick",
+    "VideoUnmask",
+    "VideoUnmaskSwap"
+   ]
+  },
+  "sim/robomme/perception.py": {
+   "b957d8b4af": [
+    "BinFill",
+    "ButtonUnmask",
+    "ButtonUnmaskSwap",
+    "InsertPeg",
+    "MoveCube",
+    "PatternLock",
+    "PickHighlight",
+    "PickXtimes",
+    "RouteStick",
+    "StopCube",
+    "SwingXtimes",
+    "VideoPlaceButton",
+    "VideoPlaceOrder",
+    "VideoRepick",
+    "VideoUnmask",
+    "VideoUnmaskSwap"
+   ]
+  },
+  "sim/robomme/plus_episode.py": {
+   "f8ba54911c": [
+    "BinFill",
+    "ButtonUnmask",
+    "ButtonUnmaskSwap",
+    "InsertPeg",
+    "PatternLock",
+    "PickHighlight",
+    "PickXtimes",
+    "RouteStick",
+    "StopCube",
+    "SwingXtimes",
+    "VideoRepick",
+    "VideoUnmask",
+    "VideoUnmaskSwap"
+   ],
+   "223b88c555": [
+    "MoveCube"
+   ],
+   "c3786b7629": [
+    "VideoPlaceButton"
+   ],
+   "aaa911ae01": [
+    "VideoPlaceOrder"
+   ]
+  },
+  "sim/robomme/record_still.py": {
+   "d6b718427b": [
+    "BinFill",
+    "ButtonUnmask",
+    "ButtonUnmaskSwap",
+    "InsertPeg",
+    "MoveCube",
+    "PatternLock",
+    "PickHighlight",
+    "PickXtimes",
+    "RouteStick",
+    "StopCube",
+    "SwingXtimes",
+    "VideoPlaceButton",
+    "VideoPlaceOrder",
+    "VideoRepick",
+    "VideoUnmask",
+    "VideoUnmaskSwap"
+   ]
+  },
+  "sim/robomme/run.py": {
+   "1113ca0b95": [
+    "BinFill",
+    "ButtonUnmask",
+    "ButtonUnmaskSwap",
+    "InsertPeg",
+    "MoveCube",
+    "PatternLock",
+    "PickHighlight",
+    "PickXtimes",
+    "RouteStick",
+    "StopCube",
+    "SwingXtimes",
+    "VideoPlaceButton",
+    "VideoPlaceOrder",
+    "VideoRepick",
+    "VideoUnmask",
+    "VideoUnmaskSwap"
+   ]
+  },
+  "sim/robomme/runtime.py": {
+   "edb79ddbb4": [
+    "BinFill",
+    "InsertPeg",
+    "PatternLock",
+    "PickXtimes",
+    "StopCube",
+    "SwingXtimes",
+    "VideoRepick",
+    "VideoUnmask",
+    "VideoUnmaskSwap"
+   ],
+   "b0e1e8f0a1": [
+    "ButtonUnmask",
+    "ButtonUnmaskSwap",
+    "PickHighlight"
+   ],
+   "eb19a487f3": [
+    "MoveCube"
+   ],
+   "93ed88e43d": [
+    "RouteStick"
+   ],
+   "21a52c2040": [
+    "VideoPlaceButton",
+    "VideoPlaceOrder"
+   ]
+  },
+  "sim/robomme/stick_runtime.py": {
+   "a60f4774fc": [
+    "BinFill",
+    "ButtonUnmask",
+    "ButtonUnmaskSwap",
+    "InsertPeg",
+    "MoveCube",
+    "PatternLock",
+    "PickHighlight",
+    "PickXtimes",
+    "RouteStick",
+    "StopCube",
+    "SwingXtimes",
+    "VideoPlaceButton",
+    "VideoPlaceOrder",
+    "VideoRepick",
+    "VideoUnmask",
+    "VideoUnmaskSwap"
+   ]
+  },
+  "sim/robomme/summary.py": {
+   "2db0ac23ca": [
+    "BinFill",
+    "ButtonUnmask",
+    "ButtonUnmaskSwap",
+    "InsertPeg",
+    "MoveCube",
+    "PatternLock",
+    "PickHighlight",
+    "PickXtimes",
+    "RouteStick",
+    "StopCube",
+    "SwingXtimes",
+    "VideoPlaceButton",
+    "VideoPlaceOrder",
+    "VideoRepick",
+    "VideoUnmask",
+    "VideoUnmaskSwap"
+   ]
+  },
+  "sim/robomme/video_tracks.py": {
+   "4214092b03": [
+    "BinFill",
+    "ButtonUnmask",
+    "ButtonUnmaskSwap",
+    "InsertPeg",
+    "MoveCube",
+    "PatternLock",
+    "PickHighlight",
+    "PickXtimes",
+    "RouteStick",
+    "StopCube",
+    "SwingXtimes",
+    "VideoPlaceButton",
+    "VideoPlaceOrder",
+    "VideoRepick",
+    "VideoUnmask",
+    "VideoUnmaskSwap"
+   ]
+  }
+ },
+ "redaction_note": "Public release copy scrubbed of local home/dev paths, host aliases, and non-runtime draft notes; all evaluated runtime Python code is AST-identical to the frozen development tags (pre_redaction_tree)."
+}

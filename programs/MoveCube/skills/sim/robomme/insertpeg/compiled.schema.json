@@ -1,0 +1,9 @@
+{"type": "object", "additionalProperties": false,
+ "required": ["grasp_end", "insert_end", "grasp_xy", "insert_xy", "box", "other_peg_ends", "side", "evidence_agrees", "notes"],
+ "properties": {"grasp_end": {"type": "integer"}, "insert_end": {"type": "integer"},
+  "grasp_xy": {"type": "array", "items": {"type": "number"}, "minItems": 2, "maxItems": 2},
+  "insert_xy": {"type": "array", "items": {"type": "number"}, "minItems": 2, "maxItems": 2},
+  "box": {"type": "integer"},
+  "other_peg_ends": {"type": "array", "items": {"type": "integer"}},
+  "side": {"type": "string", "enum": ["left", "right"]},
+  "evidence_agrees": {"type": "boolean"}, "notes": {"type": "string"}}}

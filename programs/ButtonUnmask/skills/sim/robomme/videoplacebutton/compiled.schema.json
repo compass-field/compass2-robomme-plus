@@ -1,0 +1,7 @@
+{"type": "object", "additionalProperties": false,
+ "required": ["target_cube", "place_target", "other_targets", "non_target_cubes", "button", "tracker_agrees", "notes"],
+ "properties": {"target_cube": {"type": "integer"}, "place_target": {"type": "integer"},
+  "other_targets": {"type": "array", "items": {"type": "integer"}},
+  "non_target_cubes": {"type": "array", "items": {"type": "integer"}},
+  "button": {"type": "integer"},
+  "tracker_agrees": {"type": "boolean"}, "notes": {"type": "string"}}}

@@ -1,0 +1,4 @@
+{"type": "object", "additionalProperties": false,
+ "required": ["sequence", "tracker_agrees", "notes"],
+ "properties": {"sequence": {"type": "array", "items": {"type": "integer"}},
+  "tracker_agrees": {"type": "boolean"}, "notes": {"type": "string"}}}

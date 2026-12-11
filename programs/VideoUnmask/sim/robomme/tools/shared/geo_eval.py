@@ -5,7 +5,8 @@ For each task demo episode a few frames are sampled (first and last video frame,
 frame, plus `--extra` evenly spaced ones); both cameras are detected. Writes <out>/geo_<Task>.jpg sheets (front and
 wrist overlays with object numbers, colour names and kinds) and <out>/geo_eval.json (counts, timing, exceptions).
 
-Usage: geo_eval.py --out DIR [--tasks A,B] [--extra 2] [--glob '<ROBOMME_PLUS_DEMOS_DIR>/*/*.h5']
+Usage: geo_eval.py --out DIR [--extra 2] [--glob '<dev dir>/demos/h5/*.h5']
+(default glob: $COMPASS_DEMO_GLOB, else the demos of this checkout's own dev dir, <dev dir>/demos/h5/*.h5)
 """
 import argparse, glob, json, os, sys, time, traceback
 from pathlib import Path
@@ -13,6 +14,7 @@ import numpy as np
 import h5py
 from PIL import Image, ImageDraw
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+DEMO_GLOB = os.environ.get('COMPASS_DEMO_GLOB', str(Path(__file__).resolve().parents[5] / 'demos' / 'h5' / '*.h5'))
 from tasks import plus_geo as pg
 
 
@@ -49,7 +51,7 @@ def main():
     ap.add_argument('--out', required=True)
     ap.add_argument('--tasks', default='')
     ap.add_argument('--extra', type=int, default=1)
-    ap.add_argument('--glob', default=os.environ.get('ROBOMME_PLUS_DEMOS_GLOB', './demos/*/h5/*.h5'))
+    ap.add_argument('--glob', default=DEMO_GLOB)
     a = ap.parse_args()
     os.makedirs(a.out, exist_ok=True)
     want = set(filter(None, a.tasks.split(',')))

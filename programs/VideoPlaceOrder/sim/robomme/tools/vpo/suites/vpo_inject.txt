@@ -1,0 +1,32 @@
+# VideoPlaceOrder injection & stress suite (name episode variant spec-json|none)
+# 1. Execution-time target swaps (early, during carry, fast, double sequential)
+swap_early_e0 0 plus {"exec_swaps":[{"start":15,"dur":30,"other_idx":0}]}
+swap_early_e1 1 plus {"exec_swaps":[{"start":15,"dur":30,"other_idx":1}]}
+swap_early_e2 2 plus {"exec_swaps":[{"start":15,"dur":30,"other_idx":0}]}
+swap_carry_e1 1 plus {"exec_swaps":[{"start":65,"dur":30,"other_idx":0}]}
+swap_carry_e2 2 plus {"exec_swaps":[{"start":65,"dur":30,"other_idx":1}]}
+swap_fast_e3 3 plus {"exec_swaps":[{"start":20,"dur":18,"other_idx":0,"lane":0.10}]}
+swap_double_e4 4 plus {"exec_swaps":[{"start":12,"dur":26,"other_idx":0},{"start":52,"dur":26,"other_idx":1}]}
+swap_double_e5 5 plus {"exec_swaps":[{"start":12,"dur":26,"other_idx":1},{"start":52,"dur":26,"other_idx":2}]}
+# 2. Non-slot target shift to brand-new coordinate
+shift_e1 1 plus {"exec_shift":{"start":20,"dur":25,"delta":[0.08,0.06]}}
+shift_e4 4 plus {"exec_shift":{"start":20,"dur":25,"delta":[-0.07,0.07]}}
+# 3. Cube nudge during approach
+nudge_e1 1 plus {"cube_nudge":{"step":14,"delta":[0.06,-0.05]}}
+nudge_e2 2 plus {"cube_nudge":{"step":14,"delta":[-0.06,0.05]}}
+# 4. Transient occluder over target (must treat as UNKNOWN, not BROKEN)
+occlude_e1 1 plus {"occlude":{"start":15,"dur":15}}
+occlude_e2 2 plus {"occlude":{"start":20,"dur":20}}
+# 5. Appearance & lighting stress (matching/exceeding Plus perceptual variations)
+light_warm_e1 1 plus {"light":"tint_warm"}
+light_warm_e2 2 plus {"light":"tint_warm"}
+light_blue_e1 1 plus {"light":"tint_blue"}
+light_dim_e2 2 plus {"light":"dim"}
+light_spot_e1 1 plus {"light":"spot"}
+light_spot_e2 2 plus {"light":"spot"}
+# 6. Severe monochrome grey_all (triggers AnswerSheet cube binding vs no_model ablation!)
+grey_plus_e2 2 plus {"light":"grey_all"}
+grey_nomodel_e2 2 no_model {"light":"grey_all"}
+# 7. Combined hard stress (spotlight + double execution swap + occluder)
+combined_e2 2 plus {"light":"spot","exec_swaps":[{"start":15,"dur":26,"other_idx":0},{"start":55,"dur":26,"other_idx":1}]}
+combined_e4 4 plus {"light":"tint_warm","exec_swaps":[{"start":60,"dur":28,"other_idx":0}],"cube_nudge":{"step":12,"delta":[0.05,-0.04]}}

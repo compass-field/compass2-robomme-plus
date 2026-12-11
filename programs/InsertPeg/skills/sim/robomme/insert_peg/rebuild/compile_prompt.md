@@ -1,0 +1,3 @@
+A premise of the robot's current decision broke while it worked: the scene changed (e.g., the target peg or box moved, or the peg was dropped). Images: (1) the current front view, (2) the same view with regions numbered, (3) demo_sheet.png showing the recent window frames since the change.
+
+Identify the numbered region in the current frame corresponding to the target object named in rebuild.txt (the target peg if target_peg_still_there/peg_still_held broke, or the box with hole if box_still_there broke). The answer may name a region at a NEW position. The mechanical reading in rebuild.txt is a hint; trust the frames. If the frames do not settle it, answer "confident": false.

@@ -1,0 +1,16 @@
+# ButtonUnmaskSwap injection & stress suites (original RoboMME)
+extra_swap_ep0 0 plus {"extra_swap":true,"extra_swap_start":220,"extra_swap_dur":36}
+extra_swap_ep2 2 plus {"extra_swap":true,"extra_swap_start":220,"extra_swap_dur":30}
+cont_slow_ep0 0 plus {"continuous_motion":true,"cont_start":64,"cont_speed":0.06}
+cont_med_ep2 2 plus {"continuous_motion":true,"cont_start":64,"cont_speed":0.10}
+cont_fast_ep4 4 plus {"continuous_motion":true,"cont_start":64,"cont_speed":0.14}
+occluder_ep0 0 plus {"occluder":true}
+occluder_cont_ep2 2 plus {"occluder":true,"continuous_motion":true,"cont_start":64,"cont_speed":0.08}
+dim_ep0 0 plus {"dim":0.45}
+tint_warm_ep1 1 plus {"tint_warm":true}
+tint_blue_ep2 2 plus {"tint_blue":true}
+tint_extreme_ep0 0 plus {"tint_extreme":true}
+spot_ep3 3 plus {"spot":true}
+depth_noise_ep4 4 plus {"depth_noise":3.5}
+blink_ep0 0 plus {"blink":[100,104]}
+blink_rebuild_ep2 2 plus {"blink":[190,218]}

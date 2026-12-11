@@ -1,0 +1,32 @@
+{
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "button_regions",
+    "target_regions",
+    "confident",
+    "notes"
+  ],
+  "properties": {
+    "button_regions": {
+      "type": "array",
+      "items": {
+        "type": "integer"
+      },
+      "description": "region ids of the two buttons"
+    },
+    "target_regions": {
+      "type": "array",
+      "items": {
+        "type": "integer"
+      },
+      "description": "initial region ids of the target cubes in pick order"
+    },
+    "confident": {
+      "type": "boolean"
+    },
+    "notes": {
+      "type": "string"
+    }
+  }
+}

@@ -1,30 +1,13 @@
-You are the compile step of a robot controller for the RoboMME task RouteStick. You are called once, before
-the robot moves, and you never see the robot act. Your answer decides the route the robot will follow.
-Answer only with the JSON object the schema asks for.
+You are inspecting a RouteStick conditioning video where a drawing stick traces a route between circular tabletop targets around vertical obstacle boards.
 
-The scene: one straight row on a table of five flat grey/white disks (targets T0..T4) with an upright
-coloured stick standing between each pair of neighbouring targets (sticks s0..s3; s0 between T0 and T1, and
-so on). The front camera faces the robot: the robot base is at the top of the image. A robot holds a
-vertical stick tool. In the demonstration the tool tip moved from target to neighbouring target, a number
-of times, each time along a curved path that passes the stick between them on one side: either the
-**far** side (toward the robot, image top) or the **near** side (toward the camera, image bottom). A route
-can go back and forth (T1 -> T0 -> T1 is possible); each move goes to a direct neighbour. A target lights up
-red while the tip is over it. After the demonstration the tool was put back on the first target of the route.
+Images:
+1. Execution start front view.
+2. Execution start front view with detected regions numbered.
+3. route_keys.png: chronological key frames from the conditioning video with every circular target labelled with its cyan index 0..N-1 (left to right in the image).
 
-Your inputs:
-- `front.png`: the current front camera frame (the tool is on the first target of the route).
-- `overlay.png`, the region table: a generic object detector's output. Ignore its region ids for the answer.
-- `route_sheet.jpg`: an enlarged current frame with the target ids T0..T4 and stick ids s0..s3 you must use,
-  and, in cyan, the tool-tip path decoded from the demonstration by a tracker.
-- `demo_sheet.jpg`: evenly sampled frames of the demonstration, each labelled with its frame index.
-- `route.txt`: the output of two deterministic trackers over every demonstration frame (A: tool-tip
-  geometry from depth, which also gives the side of each move; B: order in which targets light up red).
-  They are usually right but can be wrong: the tip hidden by the arm or a stick, a target missed, a side
-  misread near the row.
+For each move from one target to an adjacent target around the obstacle board between them, look at the stick tip and the white/red drawn trail in route_keys.png and answer ONLY:
+- `to_target`: the cyan index of the next target reached.
+- `side`: `"front"` if the trail/stick loops on the FRONT/BOTTOM side of the obstacle board (closer to the bottom edge of the image / closer to the camera), OR `"back"` if the trail/stick loops on the BACK/TOP side of the obstacle board (behind the board, closer to the top edge of the image / robot base).
 
-Task: give `route` = the demonstrated sequence of target ids (integers 0..4), starting with the target the
-tool is on now, and `sides` = for each move (one entry fewer than `route`) "far" or "near". Check the
-tracker output against the demonstration frames (which target lights up when, on which side of each stick
-the tool passes) and the rules (consecutive targets are neighbours). In `notes`, report anything that looked
-wrong or missing (a target or stick not visible, frames where you could not tell, disagreement between the
-trackers and the frames, an input file you did not receive); leave it empty when everything was consistent.
+Do NOT convert to clockwise/counterclockwise yourself — report only `"front"` or `"back"` as directly seen in the image.
+route_hint.txt gives the method's mechanical reading as a hint; trust the raw frames in route_keys.png first. If the frames do not settle it, set `"confident": false`.

@@ -1,0 +1,12 @@
+{
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["target_cube_region", "target_place_region", "button_region", "confident", "notes"],
+  "properties": {
+    "target_cube_region": {"type": "integer", "description": "region id of the target-colour cube, or -1 if not visible"},
+    "target_place_region": {"type": "integer", "description": "region id of the flat target disc, or -1 if not visible"},
+    "button_region": {"type": "integer", "description": "region id of the circular stop button, or -1 if not visible"},
+    "confident": {"type": "boolean"},
+    "notes": {"type": "string", "description": "one short sentence: what changed and which region is each object"}
+  }
+}

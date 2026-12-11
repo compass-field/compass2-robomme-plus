@@ -1,8 +1,8 @@
-"""Registry of the 16 RoboMME-Plus task programs in this repository.
+"""Registry of the 16 RoboMME-Plus task programs in this repository (clean-r10 / dev3).
 
-Each program is the complete tree of one frozen COMPASS2 tag, vendored byte-exact
-under ``programs/<Task>/``. ``tree`` is the git tree id of that tag; the copy in this
-repository must hash to the same id (see ``tools/verify_programs.py``).
+Each program is the complete tree of one frozen COMPASS2 tag, vendored under
+``programs/<Task>/``. ``tree`` is the git tree id in ``MANIFEST.json``; the copy in
+this repository must hash to the same id (see ``tools/verify_programs.py``).
 """
 from dataclasses import dataclass
 from pathlib import Path
@@ -30,23 +30,22 @@ class Task:
 
 
 _ROWS = [
-    ("BinFill", "bf", "bf-plus-v2", "2b712e27d7092c7c3bcbcf0e02dcfa289e8ba8aa", "plus_run_bf.py"),
-    ("ButtonUnmask", "bu", "bu-plus-final", "9c1f334c096932f4bd9c0df059329141551540c0", "plus_run_bu.py"),
-    ("ButtonUnmaskSwap", "bus", "bus-plus-final", "79e38d110996fb41c30289d8d9420e8943592ed4", "plus_run_bus.py"),
-    ("InsertPeg", "ip", "ip-plus-v2", "bcc0e1d2920dc90965419c4a4f4ca8412be97f2e", "plus_run_ip.py"),
-    ("MoveCube", "mc", "mc-plus-final", "c8756cc68f53f3664a16037a7f6ea920a23b47ea", "plus_run_mc.py"),
-    ("PatternLock", "pl", "pl-plus-final", "4fe832d7c6ee538439cf9b094338ad8ce214197e", "plus_run_pl.py"),
-    ("PickHighlight", "ph", "ph-plus-final", "3350b5464d5444ebc6a45beff5fab2636c669c35", "plus_run_ph.py"),
-    ("PickXtimes", "px", "px-plus-final", "08e17c844161b2fb037a085f41a4c2ee61ab26f4", "plus_run_px.py"),
-    ("RouteStick", "rs", "rs-plus-final", "7a6fd582b308ddc52d6d8db3f60ca5d1146a75e4", "plus_run_rs.py"),
-    ("StopCube", "sc", "sc-plus-final", "921b36a8c61f54a6222dbd79524aa0caab46e2b3", "plus_run_sc.py"),
-    ("SwingXtimes", "sx", "sx-plus-final", "d1b12c88558fbbb256b88b113b0e01f83591407e", "plus_run_sx.py"),
-    # VideoPlaceButton was the first Plus task; its entry point kept the generic name.
-    ("VideoPlaceButton", "vpb", "vpb-plus-v3", "e736e8bd23de3c174640868462a1ba12021aee09", "plus_run.py"),
-    ("VideoPlaceOrder", "vpo", "vpo-plus-final", "428ef6acede911af7c6fde01162a6843da380a3c", "plus_run_vpo.py"),
-    ("VideoRepick", "vr", "vr-plus-v3", "9d5fe0050406f62bddd8a3df4ebe860423a69eb8", "plus_run_vr.py"),
-    ("VideoUnmask", "vu", "vu-plus-v3", "6179d030de99664c023fb2e0cd78b17eff89dc7e", "plus_run_vu.py"),
-    ("VideoUnmaskSwap", "vus", "vus-plus-v3", "9ff9cba3759b50713f6bc2cdbc26789279e7308e", "plus_run_vus.py"),
+    ("BinFill", "bf", "bf-c3-final", "3a1762db739df04b9b60d3b1bbdbf1dcf1e331d6", "plus_run.py"),
+    ("ButtonUnmask", "bu", "bu-c3-final", "58071ccb680eca2a53e868216e5bf4049c355e8c", "plus_run.py"),
+    ("ButtonUnmaskSwap", "bus", "bus-c3-final", "26de55f8f488627a73ce5867d6f1d2ad03759fef", "plus_run.py"),
+    ("InsertPeg", "ip", "ip-c3-final", "5add3d9060b6ab8f9a83095a7f8eee4e04abe593", "plus_run.py"),
+    ("MoveCube", "mc", "mc-c3-final", "513a6874679da049ece24f2a29fd1b1dee2c620b", "plus_run.py"),
+    ("PatternLock", "pl", "pl-c3-final", "d31b2a0e1488d274a079986586681db966d309f7", "plus_run.py"),
+    ("PickHighlight", "ph", "ph-c3-final", "0b8e32b988e8cd98989c6886dd296e44709aea1f", "plus_run.py"),
+    ("PickXtimes", "px", "px-c3-final", "545c789237fa73aec99b018360e0137bfa263c72", "plus_run.py"),
+    ("RouteStick", "rs", "rs-c3-final", "4fa00a5d59a343876b85a729f21de5b312adbe5a", "plus_run.py"),
+    ("StopCube", "sc", "sc-c3-final", "1e60a4ce1c05691b4d4d2cb460056d610a08a0a0", "plus_run.py"),
+    ("SwingXtimes", "sx", "sx-c3-final", "1f76bb0ae4983498ac8597ab3b6767039500f8df", "plus_run.py"),
+    ("VideoPlaceButton", "vpb", "vpb-c3-final", "e10fd66982731c3dbaa4fcf1ce314c6311139726", "plus_run.py"),
+    ("VideoPlaceOrder", "vpo", "vpo-c3-final", "14d10e893f89ca5f93dc466bb7d268833e6eee67", "plus_run.py"),
+    ("VideoRepick", "vr", "vr-c3-final", "39947d1b0b68664d46ceab815280d1cb4f317af9", "plus_run.py"),
+    ("VideoUnmask", "vu", "vu-c3-final", "aa64a90fbe1586d6e26c8ae43d792606b41dcfad", "plus_run.py"),
+    ("VideoUnmaskSwap", "vus", "vus-c3-final", "07455d1590b5366435375968829113ebe035834b", "plus_run.py"),
 ]
 
 TASKS = {name: Task(name, abbr, tag, commit, runner) for name, abbr, tag, commit, runner in _ROWS}

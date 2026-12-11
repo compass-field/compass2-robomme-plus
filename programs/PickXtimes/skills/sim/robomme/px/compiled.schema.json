@@ -1,0 +1,13 @@
+{
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["target_cube_region", "target_place_region", "button_region", "repeats", "confident", "notes"],
+  "properties": {
+    "target_cube_region": {"type": "integer", "description": "region id of the target-colour cube, or -1 if missing"},
+    "target_place_region": {"type": "integer", "description": "region id of the flat target disc, or -1 if missing"},
+    "button_region": {"type": "integer", "description": "region id of the circular stop button, or -1 if missing"},
+    "repeats": {"type": "integer", "description": "number of pick-and-place repetitions requested"},
+    "confident": {"type": "boolean"},
+    "notes": {"type": "string", "description": "one short sentence: the decisive visual and geometric evidence"}
+  }
+}

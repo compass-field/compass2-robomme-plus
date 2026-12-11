@@ -1,2 +1,0 @@
-{"type": "object", "additionalProperties": false, "required": ["number", "confident", "notes"],
- "properties": {"number": {"type": "integer"}, "confident": {"type": "boolean"}, "notes": {"type": "string"}}}

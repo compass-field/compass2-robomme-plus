@@ -131,7 +131,7 @@ def parse_packet(raw) -> dict:
     out["extrinsic"] = e
     _, K = _find(flat, ["front", "intrinsic"])
     out["intrinsics"] = None if K is None else np.asarray(_last(K, 2), dtype=float)
-    # Wrist RGB-D (used by the ButtonUnmaskSwap container tracker; other tasks ignore it). The camera-to-world pose
+    # Wrist RGB-D (for trackers that use the wrist camera; others ignore it). The camera-to-world pose
     # is converted with the axis convention found for the front camera of the same packet.
     _, wdep = _find(flat, ["wrist", "depth"])
     out["wrist_depth"] = None
@@ -310,7 +310,7 @@ def _sheet(frames, idx, cols=6):
 
 
 def write_layout_dump(d: Path, video: list, reset: dict, goal: str, extra: dict | None = None, demo_frames: int = 24,
-                      task: str = "VideoPlaceButton"):
+                      task: str = "unknown"):
     """Write a layout dump (the files of dump_reset.py) from parsed video frames and the reset frame.
 
     Args:

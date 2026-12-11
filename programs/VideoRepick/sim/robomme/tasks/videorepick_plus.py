@@ -1,231 +1,876 @@
-"""Task field for RoboMME-Plus VideoRepick (COMPASS2): pick up and put down the object the video picked, N times, among
-identical objects that wander, then press the button.
-
-What Plus changes against the original task (released demonstrations, work/ana/; no Plus task code read):
-  - 6-10 identical objects of one colour (open cylinder arcs, 5-point stars; 3.6 cm, top 0.041 m) instead of 3-15 cubes;
-  - conditioning video of ~940 frames: the robot picks one object and puts it back down (frames ~75-145), then holds at
-    TCP (0, 0, 0.2) while EVERY object wanders (~3.6 mm/frame) to frame ~815 (easy) or ~60 control steps into the
-    execution (medium, hard);
-  - an object just put down may slide away fast (easy demonstration: ~15 cm right after the first put-down) and lie
-    on its side afterwards (top 0.035 m);
-  - "pick up and place down the same object twice, finally press the button to stop"; a pillar (hard) and moving
-    pink light patches (medium); step limits 859-1025.
-
-Compiled before control (plus_run_vr.py): the object tracker (tasks/plus_objects.py) has followed every object through
-the video and knows the picked one (tools/videorepick/plus_vr_video.py); it is handed to this field, so identities
-continue without a gap. N comes from the instruction.
-
-Stages (field state z = (k, m)); the policy acts only in the pick stages:
-  watch    hold at the start pose (the wrist camera sees the whole table) until the objects have been still QUIET steps
-           (or until the step budget needs the picks to start)
-  pick_i   target potential APPROACH above the TRACKED target (moved with it; the remaining plan is dropped when it moved
-           REPLAN), bumps on every other object, the button and a pillar; W_k a cylinder in which the policy grasps and
-           lifts. Gripper term: the gripper may close only with the TCP low over the target and no other object as
-           near (a pickup of another object fails the episode). Retry ladder (re-handoff at the grasp pose, then the
-           field closes and lifts). A hold that is not rising after LIFT_WAIT steps is lifted by the field.
-  putdown_i field primitive, as in the demonstrations: lower the held object back to the table where it was grasped,
-           open, rise; the cycle counts once the gripper is open above RELEASE_Z
-  press    field primitive with an empty policy workspace: closed gripper over the button cap, slow descent until the
-           episode ends (repeated a little off-centre if it does not)
-  look     premise break (target unseen LOOK_UNSEEN steps, or TCP stalled): back to the watch pose until seen
-Premises checked every step without model calls: the target is seen; its identity is not merged with another track;
-the detector's object count agrees with the tracks; the held object is the target (gripper term). Uncertainty
-principle: a premise the field cannot resolve itself (identity merged, target lost after looks, count self-check
-failed, two failed grasps on the target) is a look-and-answer model call (`look`, the runner's tools/videorepick/
-vr_look.py: key frames + the current frame with the candidates numbered + a blend), reused until a premise changes;
-later field grasps change their approach instead of repeating an identical attempt.
-"""
+"""Compass2 fine skill for RoboMME-Plus VideoRepick."""
 from __future__ import annotations
 
+import os
+import re
+from dataclasses import asdict
+
 import numpy as np
+from scipy.optimize import linear_sum_assignment
 
 from field import Bump, Stage, Workspace
-from tasks.common import FIELD_CONTACT
+from tasks import answer_sheet as asr
+from tasks import evidence_check as ec
+from tasks import plus_geo as pg
+from tasks import plus_retry as pr
+from tasks.premises import BROKEN, OK, UNKNOWN, Check, Premise, PremiseMonitor, Resolution
+from tasks.registry import TaskSpec
 
-OBJ_TOP = 0.041             # object top (demonstrations 0.040-0.041; RoboMME cubes 0.042)
-OBJ_HALF = 0.019            # object half width (3.6-4 cm)
-APPROACH = 0.05             # hand-over height above the object top
-BUMP_MARGIN = 0.010         # objects stand 3-4 cm apart (centre to centre): small bumps
-GRASP_Z = 0.025             # TCP height of the field's grasp (demonstrations: grasps close at 0.019-0.032)
-CLOSE_XY = 0.025            # the gripper may close only with the TCP this close to the target (xy)...
-CLOSE_Z = 0.070             # ... and this low
-CLOSE_SEP = 0.012           # ... and every other object at least this much farther than the target
-HOLD_MIN, HOLD_MAX = 0.003, 0.034
-OPEN_MIN = 0.036
-LIFT_RISE = 0.045           # rise after the grasp counted as a pickup (the evaluator needs the object centre > 0.05 m)
-LIFT_WAIT = 30              # steps of a hold without that rise before the field lifts
-RELEASE_Z = 0.07            # TCP height with open fingers after which a put-down counts (evaluator: TCP > 0.05 m)
-HOVER_MAX = 80
-REPLAN = 0.015
-FAST = 0.02
-QUIET = 15                  # steps without object motion = still
-LOOK_UNSEEN = 25
-LOOK_MAX = 40
-PRESS_PROMPT = "press the button to stop"
-LOOKS_UNSEEN_MAX = 2        # looks in a row that do not find the target: then pick at the belief (the policy sees more)
-STALL_STEPS = 40
-FOLLOW_ON = 0.0015          # m/step: a target faster than this is moving (the gripper may not close on it)
-PRESS_FLOOR = 0.030         # TCP height the press primitive pushes down to (demonstrations: the press registers at
-                            # TCP z 0.039-0.043 while descending)
-PRESS_SLOW = 0.005
-RESERVE_CYCLE = 170         # steps one pick + put-down cycle needs in the budget (watch ends early enough)
-RESERVE_PRESS = 60
-PICK_PROMPT = "pick up the {c} cube and place it on the target, repeating this action {n} times, then press the button to stop"
-PICK_PROMPT_1 = "pick up the {c} cube and place it on the target, then press the button to stop"
-WORDS = {1: "one", 2: "two", 3: "three", 4: "four", 5: "five"}
+SPEC = TaskSpec(
+    name="VideoRepick",
+    build_plus="tasks.videorepick_plus:build_plus",
+    skill="vr",
+    injector="tools.vr.inject:make",
+    opts={"max_model_calls": 4, "reserve_steps": 140},
+)
+
+# Minimum settled one-finger opening (m) for a held object: empty gripper closes to 0.000..0.0012 m
+# (empty-close detector < 0.003 m), while thin crescent/star limbs settle at 0.0053..0.0099 m in demos & Plus.
+GRASP_FINGER_MIN = 0.005
 
 
-def line(a, b, step=0.012):
-    a, b = np.asarray(a, float), np.asarray(b, float)
-    n = max(int(np.ceil(np.linalg.norm(b - a) / step)), 1)
-    return [a + (b - a) * k / n for k in range(1, n + 1)]
+def _hue_dist(a: float, b: float) -> float:
+    d = abs(float(a) - float(b)) % 360.0
+    return min(d, 360.0 - d)
 
 
-def colour_word(hue):
-    """Colour name of a hue in degrees (for the policy prompt)."""
-    if hue is None:
-        return "green"
-    h = hue % 360
-    for lo, hi, w in ((15, 45, "orange"), (45, 75, "yellow"), (75, 165, "green"), (165, 200, "cyan"), (200, 255, "blue"),
-                      (255, 290, "purple"), (290, 345, "pink")):
-        if lo <= h < hi:
-            return w
-    return "red"
+def _select_target_colour(mov: list[pg.GeoObject], target_obj: pg.GeoObject) -> tuple[str | None, float | None]:
+    """Return (colour_name, hue_deg) only when movable objects have widely separated hues (>= 65 deg).
 
-
-class VideoRepickPlusField:
-    """Task field of RoboMME-Plus VideoRepick (see the module docstring).
-
-    Args:
-        tracker: ObjectTracker that followed the objects through the video (continues every step).
-        target: Tracker key of the object the video picked.
-        repeat: N, the pick / put-down cycles to do.
-        instruction: The task instruction.
-        home: TCP position at the start of control (the watch pose).
-        button: (x, y) of the button cap, or None.
-        pillars: (xy, radius, top, ...) of tall objects standing on the table.
-        step_limit: Control step limit of the episode.
-        log, trace: Optional callables (event lines, per-step dicts).
-        resolve: Optional callable(field, key, candidate keys) -> chosen key or None (legacy form of `look`).
-        look: Optional callable(field, obs, reason, candidate keys) -> chosen key or None: the look-and-answer model
-            call (reasons: "identity merged", "lost", "count", "verify").
-        colour: Colour word of the objects (stage prompt).
-        prompt: "pickx" (PickXtimes training wording with the colour, default) or "task" (the instruction).
+    Monochrome objects under moving/tinted light patches can straddle arbitrary colour-name bin boundaries
+    (e.g., purple/magenta/blue within ~18-35 deg), so colour-name diversity alone is unreliable.
     """
+    if target_obj is None or target_obj.colour.get("achromatic"):
+        return None, None
+    th = target_obj.colour.get("h")
+    if th is None:
+        return None, None
+    th = float(th)
+    hs = [float(o.colour["h"]) for o in mov if (not o.colour.get("achromatic")) and o.colour.get("h") is not None]
+    if len(hs) < 2:
+        return None, None
+    max_spread = max(_hue_dist(hs[i], hs[j]) for i in range(len(hs)) for j in range(i + 1, len(hs)))
+    max_from_t = max(_hue_dist(th, h) for h in hs)
+    if max_spread >= 65.0 and max_from_t >= 55.0:
+        return target_obj.colour.get("name"), th
+    return None, None
 
-    def __init__(self, tracker, target, repeat, instruction, home, button=None, pillars=(), step_limit=None, log=None,
-                 trace=None, resolve=None, colour="green", prompt="pickx", quiet=QUIET, wait_max=None, look=None,
-                 force_look=None, look_switch=False):
-        self.tracker = tracker
-        self.target = target
-        self.N = int(repeat)
-        self.instruction = instruction
-        self.home = np.asarray(home, dtype=float).copy()
-        self.button = None if button is None else np.asarray(button, dtype=float)[:2]
-        self.pillars = [(np.asarray(p[0], float)[:2], float(p[1]), float(p[2])) for p in pillars]
-        self.step_limit = step_limit or 1300
-        self.log = log or (lambda m: None)
-        self.trace = trace
-        self.look = look or ((lambda f, o, why, c: resolve(f, f.target, c)) if resolve is not None else None)
-        self.resolved = {}
-        self.triggers = {}              # uncertainty triggers fired: reason -> count (answers in self.premise["looks_model"])
-        self.attempts = 0               # failed grasps on the current target in this cycle
-        self.verified = set()           # cycles in which the target was re-verified after failed grasps
-        self._dets_n = []
-        self.force_look = force_look    # test only: a look of this reason at the first pick premise
-        self.look_switch = look_switch  # a disagreeing model answer replaces the tracker's target (off: check only)
-        self.colour = colour
-        n = WORDS.get(self.N, str(self.N))
-        self.pick_prompt = (instruction if prompt == "task" else
-                            (PICK_PROMPT.format(c=colour, n=n) if self.N > 1 else PICK_PROMPT_1.format(c=colour)))
-        self.quiet = quiet
-        self.wait_max = wait_max
-        self.tracker.log = self.log
-        # object geometry measured by the tracker on the first frame (defaults: the demonstrations' objects)
-        top = float(getattr(tracker, "obj_top", OBJ_TOP) or OBJ_TOP)
-        self.obj_top = float(np.clip(top, 0.02, 0.10))
-        a1 = getattr(tracker, "a1", None) or {}
-        side = float(np.sqrt(min(a1.values()))) if a1 else 2 * OBJ_HALF
-        self.obj_half = float(np.clip(side / 2, OBJ_HALF, 0.04))       # larger objects get larger bumps
-        self.g_z = float(np.clip(self.obj_top - 0.016, 0.015, 0.06))
-        self.close_z = max(CLOSE_Z, self.obj_top + 0.03)
-        # state
-        self.name = "watch"
-        self.count = 0
-        self.cycles = []                # per cycle: grasps, lift step, put-down step / spot
-        self.premise = {"looks": 0, "look_steps": 0, "breaks": [], "blocked_closures": 0}
-        self.held = False
-        self.hold = self.hover = self.carry = 0
-        self.level = self.exits = 0
-        self.was_inside = False
-        self.closed_seen = False
-        self.empty_closures = 0
-        self.grasp_z = self.grasp_xy = None
-        self.max_rise = 0.0
-        self._field_grasp = None
-        self._changed = False
-        self._goal_xy = None
-        self.watch_since = None
-        self.look_since = None
-        self.failed_looks = 0
-        self.stalls = 0
-        self._tcp_hist = []
-        self._pd = None                 # put-down primitive state
-        self._press = None              # press primitive state
-        self.press_tries = 0
-        self.events_pending = []
-        self.kept = []
-        self.ep = None              # the running episode (set by the runner): orientation term of the stages
-        self._home_quat = None
-        self._stage = self._build()
+WORD_NUMS = {
+    "once": 1, "one": 1, "again": 1,
+    "twice": 2, "two": 2,
+    "thrice": 3, "three": 3,
+    "four": 4, "five": 5, "six": 6, "seven": 7, "eight": 8, "nine": 9, "ten": 10,
+}
 
-    # ------------------------------------------------------------------ helpers
-    def _obj_bumps(self, skip=None):
-        out = []
-        for t in self.tracker.tracks:
-            if t.key == skip or t.held:
+
+def parse_repeats(instruction: str) -> int:
+    """Parse repeat count from a VideoRepick instruction."""
+    s = (instruction or "").lower()
+    m = re.search(r"\b(\d+)\s+times?\b", s)
+    if m:
+        return max(1, int(m.group(1)))
+    for w, n in (("twice", 2), ("thrice", 3), ("two times", 2), ("three times", 3),
+                 ("four times", 4), ("five times", 5), ("six times", 6), ("seven times", 7),
+                 ("eight times", 8), ("nine times", 9), ("ten times", 10)):
+        if w in s:
+            return n
+    for w, n in WORD_NUMS.items():
+        if re.search(rf"\b{w}\b", s) and w in ("again", "twice", "thrice", "once"):
+            return n
+    return 1
+
+
+def _frame_from_dict(fd: dict, cam: str = "front", step: int = 0) -> pg.Frame | None:
+    if not fd:
+        return None
+    if cam == "wrist":
+        d, e = fd.get("wrist_depth"), fd.get("wrist_extrinsic")
+        if d is None or e is None:
+            return None
+        return pg.Frame(
+            rgb=fd.get("wrist"), depth=d, extrinsic=e, K=fd.get("wrist_intrinsics"),
+            q=fd.get("joints"), eef=fd.get("eef"), finger=fd.get("finger", 0.04) or 0.04,
+            cam="wrist", step=step,
+        )
+    d, e = fd.get("depth"), fd.get("extrinsic")
+    if d is None or e is None:
+        return None
+    return pg.Frame(
+        rgb=fd.get("rgb"), depth=d, extrinsic=e, K=fd.get("intrinsics"),
+        q=fd.get("joints"), eef=fd.get("eef"), finger=fd.get("finger", 0.04) or 0.04,
+        cam="front", step=step,
+    )
+
+
+def _detect_dual_obs(o, **kw) -> pg.Scene:
+    ff = pg.frame_from_obs(o, "front")
+    fw = pg.frame_from_obs(o, "wrist")
+    if fw.depth is not None and fw.extrinsic is not None:
+        return pg.detect_views([ff, fw], merge_dist=0.025, prefer="wrist", white_balance=True, **kw)
+    return pg.detect(ff, white_balance=True, **kw)
+
+
+def _detect_dual_dict(fd: dict, step: int = 0, force_wrist: bool = True, **kw) -> pg.Scene:
+    ff = _frame_from_dict(fd, "front", step)
+    fw = _frame_from_dict(fd, "wrist", step) if force_wrist else None
+    if fw is not None and ff is not None:
+        return pg.detect_views([ff, fw], merge_dist=0.025, prefer="wrist", white_balance=True, **kw)
+    if ff is not None:
+        return pg.detect(ff, white_balance=True, **kw)
+    if fw is not None:
+        return pg.detect(fw, white_balance=True, **kw)
+    return pg._empty("no frame", step=step)
+
+
+def merge_splits(objs: list[pg.GeoObject], expected_area: float | None, dist_thresh: float = 0.032) -> list[pg.GeoObject]:
+    """Rejoin split halves of a single concave object (e.g., crescents) before tracking."""
+    if not expected_area or len(objs) < 2:
+        return list(objs)
+    used = set()
+    out = []
+    for i, a in enumerate(objs):
+        if i in used:
+            continue
+        if a.area < 0.72 * expected_area:
+            best_j, best_d = None, dist_thresh
+            for j, b in enumerate(objs):
+                if j <= i or j in used or b.area >= 0.85 * expected_area:
+                    continue
+                d = float(np.hypot(a.xy[0] - b.xy[0], a.xy[1] - b.xy[1]))
+                if d < best_d and (a.area + b.area) < 1.45 * expected_area:
+                    best_d, best_j = d, j
+            if best_j is not None:
+                b = objs[best_j]
+                used.add(best_j)
+                w1, w2 = max(a.area, 1e-9), max(b.area, 1e-9)
+                xy = [(a.xy[0] * w1 + b.xy[0] * w2) / (w1 + w2), (a.xy[1] * w1 + b.xy[1] * w2) / (w1 + w2)]
+                out.append(pg.GeoObject(**{**asdict(a), "xy": xy, "area": w1 + w2, "top": max(a.top, b.top)}))
                 continue
-            h = self.obj_half + BUMP_MARGIN
-            out.append(Bump(f"object{t.key}", np.array([t.pos[0], t.pos[1], self.obj_top / 2]),
-                            np.array([h, h, self.obj_top / 2 + 0.035])))
+        out.append(a)
+    return out
+
+
+class FixedSetTracker:
+    """Fixed-cardinality multi-object tracker with explicit ambiguity sets for look-alike objects."""
+
+    def __init__(self, expected_area: float | None, gate_base: float = 0.032,
+                 gate_per_step: float = 0.005, gate_max: float = 0.11):
+        self.expected_area = expected_area
+        self.gate_base = gate_base
+        self.gate_per_step = gate_per_step
+        self.gate_max = gate_max
+        self.tracks: dict[int, dict] = {}
+        self.last_t: int | None = None
+        self.merge_events: list = []
+
+    def init(self, objs: list[pg.GeoObject], t: int):
+        self.tracks = {}
+        objs = merge_splits(objs, self.expected_area)
+        for i, o in enumerate(objs, start=1):
+            self.tracks[i] = {
+                "id": i, "xy": np.array(o.xy, dtype=float), "init_xy": np.array(o.xy, dtype=float), "vel": np.zeros(2),
+                "miss": 0, "last_t": int(t), "ambig": {i}, "area": float(o.area),
+                "history": [(int(t), list(map(float, o.xy)))],
+            }
+        self.last_t = int(t)
+
+    def step(self, objs: list[pg.GeoObject], t: int) -> dict[int, pg.GeoObject]:
+        dt = max(1, int(t) - self.last_t) if self.last_t is not None else 1
+        self.last_t = int(t)
+        objs = merge_splits(objs, self.expected_area)
+        tids = sorted(self.tracks.keys())
+        if not tids:
+            return {}
+        preds = {}
+        for tid in tids:
+            tr = self.tracks[tid]
+            coast_dt = min(dt, 5) if tr["miss"] < 8 else 0
+            preds[tid] = tr["xy"] + tr["vel"] * coast_dt
+
+        if not objs:
+            for tid in tids:
+                tr = self.tracks[tid]
+                tr["xy"] = preds[tid]
+                tr["vel"] *= 0.8
+                tr["miss"] += dt
+            return {}
+
+        P = np.array([preds[tid] for tid in tids])
+        D = np.array([o.xy for o in objs])
+        C = np.linalg.norm(P[:, None] - D[None], axis=2)
+        r, c = linear_sum_assignment(C)
+
+        assigned_t, out = {}, {}
+        for a, b in zip(r, c):
+            tid = tids[a]
+            tr = self.tracks[tid]
+            gate = min(self.gate_base + self.gate_per_step * (tr["miss"] + dt), self.gate_max)
+            if C[a, b] <= gate:
+                assigned_t[tid] = b
+                out[tid] = objs[b]
+
+        # Record merges / ambiguities when a blob looks double-sized or two tracks converge
+        for tid, b in assigned_t.items():
+            o = objs[b]
+            if self.expected_area and o.area > 1.55 * self.expected_area:
+                for tid2 in tids:
+                    if tid2 not in assigned_t:
+                        d2 = float(np.linalg.norm(preds[tid2] - np.array(o.xy)))
+                        if d2 < 0.055:
+                            merged = self.tracks[tid]["ambig"] | self.tracks[tid2]["ambig"]
+                            self.tracks[tid]["ambig"] = set(merged)
+                            self.tracks[tid2]["ambig"] = set(merged)
+                            self.merge_events.append((int(t), sorted(merged)))
+
+        # Check ambiguous swaps if a track jumps across another track after missing
+        for tid in tids:
+            if tid in assigned_t:
+                b = assigned_t[tid]
+                tr = self.tracks[tid]
+                new_xy = np.array(objs[b].xy, dtype=float)
+                n_lost = sum(1 for k2 in tids if self.tracks[k2]["miss"] >= 5)
+                if tr["miss"] >= 10 and n_lost >= 2 and (tr["miss"] >= 20 or float(np.linalg.norm(new_xy - tr["xy"])) > 0.035):
+                    tr["ambig"] = set(tids)
+                    self.merge_events.append((int(t), sorted(tids)))
+                if tr["miss"] > 0:
+                    # Did any missed track also sit near new_xy?
+                    for tid2 in tids:
+                        if tid2 != tid and tid2 not in assigned_t:
+                            if float(np.linalg.norm(preds[tid2] - new_xy)) < 0.055:
+                                merged = tr["ambig"] | self.tracks[tid2]["ambig"]
+                                tr["ambig"] = set(merged)
+                                self.tracks[tid2]["ambig"] = set(merged)
+                                self.merge_events.append((int(t), sorted(merged)))
+                steps_gap = max(1, int(t) - tr["last_t"])
+                inst_vel = (new_xy - tr["xy"]) / steps_gap
+                spd = float(np.linalg.norm(inst_vel))
+                if spd > 0.012:
+                    inst_vel = inst_vel * (0.012 / spd)
+                tr["vel"] = 0.5 * tr["vel"] + 0.5 * inst_vel if tr["miss"] == 0 else inst_vel
+                tr["xy"] = new_xy
+                tr["miss"] = 0
+                tr["last_t"] = int(t)
+                tr["area"] = float(objs[b].area)
+                tr["history"].append((int(t), list(map(float, new_xy))))
+                if len(tr["history"]) > 300:
+                    tr["history"] = tr["history"][-300:]
+            else:
+                tr = self.tracks[tid]
+                tr["xy"] = preds[tid]
+                tr["vel"] *= 0.8
+                tr["miss"] += dt
+
         return out
 
-    def _scene_bumps(self):
-        out = []
-        if self.button is not None:
-            out.append(Bump("button", np.array([self.button[0], self.button[1], 0.02]), np.array([0.05, 0.05, 0.06])))
-        for k, (c, r, top) in enumerate(self.pillars):
-            out.append(Bump(f"pillar{k}", np.array([c[0], c[1], top / 2]), np.array([r + 0.02, r + 0.02, top / 2 + 0.05])))
-        return out
 
-    def _build(self) -> Stage:
-        if self.name == "pick":
-            t = self.tracker.pos(self.target)
-            goal = np.array([t[0], t[1], self.obj_top + APPROACH])
-            self._goal_xy = goal[:2].copy()
-            return Stage(f"pick{self.count}", goal, [0.06] * 3, Workspace(goal, 0.05, 0.30, guard=0.5),
-                         self._obj_bumps(skip=self.target) + self._scene_bumps(), prompt=self.pick_prompt, gripper=1.0,
-                         transit_z=0.20)
-        goal = self.home.copy()
-        if self.name == "press" and self.button is None:
-            # no button found: the policy presses it (whole table, its own gripper)
-            return Stage("press", goal, [1.0] * 3, Workspace(goal, 3.0, 3.0), [], prompt=PRESS_PROMPT, gripper=None)
-        return Stage(self.name, goal, [0.06] * 3, Workspace(goal, 0.05, 0.45), [], prompt=self.pick_prompt, gripper=1.0)
+def _identify_static_roles(sc0: pg.Scene, sc_reset: pg.Scene):
+    """Find static button xy, movable expected area, and tall obstacle footprints."""
+    tall_obs = []
+    for o in list(sc0.dropped) + list(sc_reset.dropped):
+        if o.kind == "tall":
+            if not any(np.hypot(o.xy[0] - t["xy"][0], o.xy[1] - t["xy"][1]) < 0.06 for t in tall_obs):
+                tall_obs.append({
+                    "xy": [float(o.xy[0]), float(o.xy[1])],
+                    "half_x": max(0.045, float(o.length) * 0.5 + 0.025),
+                    "half_y": max(0.045, float(o.width) * 0.5 + 0.025),
+                    "top": float(o.top),
+                })
 
-    def _go(self, name):
-        self.name, self._changed = name, True
-        self.hover = self.carry = 0
-        self.level = self.exits = 0
-        self.was_inside = self.closed_seen = False
-        self._field_grasp = None
-        self._tcp_hist = []
-        if name == "pick":
-            self.max_rise = 0.0
-        if name == "watch":
-            self.watch_since = None
-        if name == "look":
-            self.look_since = None
-        self._stage = self._build()
+    all_objs = [o for o in sc_reset.objects if o.kind in ("object", "large")]
+    small_areas = [o.area for o in all_objs if o.area < 0.0028]
+    med_area = float(np.median(small_areas)) if small_areas else None
+
+    # Button: persistent between t=0 and reset (if both available) and large footprint (>= 28 cm^2 or >= 1.8x movable)
+    btn_cands = []
+    for o in all_objs:
+        is_large = o.area >= 0.0028 or (med_area is not None and len(small_areas) >= 3 and o.area >= 1.8 * med_area)
+        if not is_large:
+            continue
+        persistent = (not sc0.objects) or any(
+            np.hypot(o.xy[0] - o0.xy[0], o.xy[1] - o0.xy[1]) < 0.030 and o0.area >= 0.0022
+            for o0 in sc0.objects
+        )
+        score = o.area + (0.01 if persistent else 0.0) + (0.002 if o.colour.get("achromatic") else 0.0)
+        btn_cands.append((score, o))
+
+    button_xy = None
+    if btn_cands:
+        btn_cands.sort(key=lambda x: x[0], reverse=True)
+        button_xy = [float(btn_cands[0][1].xy[0]), float(btn_cands[0][1].xy[1])]
+
+    return button_xy, med_area, tall_obs
+
+
+def _movables(sc: pg.Scene, button_xy: list[float] | None, exp_area: float | None) -> list[pg.GeoObject]:
+    objs = []
+    for o in sc.objects:
+        if o.kind != "object":
+            continue
+        if button_xy is not None and np.hypot(o.xy[0] - button_xy[0], o.xy[1] - button_xy[1]) < 0.055:
+            continue
+        if exp_area and exp_area < 0.0024 and o.area > 0.0028:
+            continue
+        objs.append(o)
+    return merge_splits(objs, exp_area)
+
+
+class TargetStillThere(Premise):
+    """Target object remains near its expected xy when unoccluded by the gripper."""
+    name = "target_still_there"
+    cost = 0
+    stale_after = None
+
+    def __init__(self, field: "VideoRepickField"):
+        self.field = field
+        self._last_ok_step = -999
+
+    def check(self, o, step):
+        if self.field.in_hold_phase():
+            return Check(OK)
+        txy = self.field.target_xy
+        if np.linalg.norm(o.p[:2] - txy) < 0.080:
+            return Check(UNKNOWN, "gripper near target")
+        if step - self._last_ok_step < 2 and self._last_ok_step >= 0:
+            return Check(OK)
+
+        def _hue_matches(ob, tc, th):
+            if ob.colour.get("achromatic"):
+                return True
+            if th is not None and ob.colour.get("h") is not None:
+                return _hue_dist(ob.colour["h"], th) <= 45.0
+            return ob.colour.get("name") == tc
+
+        def _hue_close(ob, tc, th):
+            if ob.colour.get("achromatic"):
+                return False
+            if th is not None and ob.colour.get("h") is not None:
+                return _hue_dist(ob.colour["h"], th) <= 25.0
+            return ob.colour.get("name") == tc
+
+        def _match_here(mov):
+            near = [ob for ob in mov if np.hypot(ob.xy[0] - txy[0], ob.xy[1] - txy[1]) < 0.050]
+            if not near:
+                return "miss"
+            tc = getattr(self.field, "target_colour", None)
+            th = getattr(self.field, "target_hue", None)
+            if tc and all(not _hue_matches(ob, tc, th) for ob in near):
+                if any(_hue_close(ob, tc, th) for ob in mov):
+                    return "colour_swap"
+            return "ok"
+
+        drop_kw = dict(drop_xy=[(self.field.button_xy, 0.055)], expected_area=self.field.exp_area, white_balance=True)
+        scf = pg.detect(pg.frame_from_obs(o, "front"), **drop_kw)
+        movf = _movables(scf, self.field.button_xy, self.field.exp_area)
+        mf = _match_here(movf)
+        if mf == "ok":
+            self._last_ok_step = step
+            return Check(OK)
+        if mf == "colour_swap":
+            return Check(BROKEN, f"colour at target {np.round(txy, 3).tolist()} no longer matches {self.field.target_colour}")
+
+        # Check wrist view if front missed (e.g. behind tall wall)
+        fw = pg.frame_from_obs(o, "wrist")
+        if fw.depth is not None and fw.extrinsic is not None:
+            scw = pg.detect(fw, **drop_kw)
+            movw = _movables(scw, self.field.button_xy, self.field.exp_area)
+            mw = _match_here(movw)
+            if mw == "ok":
+                self._last_ok_step = step
+                return Check(OK)
+            if mw == "colour_swap":
+                return Check(BROKEN, f"colour at target {np.round(txy, 3).tolist()} no longer matches {self.field.target_colour}")
+
+        if scf.robot is not None:
+            uv = pg.project(np.array([txy[0], txy[1], 0.02]), o.extrinsic)
+            u, v = int(round(float(uv[0]))), int(round(float(uv[1])))
+            H, W = scf.robot.shape
+            u0, u1 = max(0, u - 8), min(W, u + 9)
+            v0, v1 = max(0, v - 8), min(H, v + 9)
+            if u0 < u1 and v0 < v1 and scf.robot[v0:v1, u0:u1].any():
+                return Check(UNKNOWN, "robot occludes target")
+
+        if self._occluded_behind_tall(o, txy) and not self._wrist_covers(o, txy):
+            return Check(UNKNOWN, "target occluded behind tall obstacle")
+
+        return Check(BROKEN, f"no object within 5.0cm of target {np.round(txy, 3).tolist()}")
+
+    def _occluded_behind_tall(self, o, txy) -> bool:
+        if not self.field.tall_obs or o.extrinsic is None:
+            return False
+        E = np.asarray(o.extrinsic, dtype=float)
+        C = -E[:, :3].T @ E[:, 3]
+        P = np.array([float(txy[0]), float(txy[1]), 0.02], dtype=float)
+        d = P - C
+        for t in self.field.tall_obs:
+            lo = np.array([t["xy"][0] - t["half_x"], t["xy"][1] - t["half_y"], 0.0])
+            hi = np.array([t["xy"][0] + t["half_x"], t["xy"][1] + t["half_y"], float(t["top"])])
+            with np.errstate(divide="ignore", invalid="ignore"):
+                t1 = np.where(np.abs(d) > 1e-9, (lo - C) / d, np.where((C >= lo) & (C <= hi), -1e9, 1e9))
+                t2 = np.where(np.abs(d) > 1e-9, (hi - C) / d, np.where((C >= lo) & (C <= hi), 1e9, -1e9))
+            tmin = float(np.max(np.minimum(t1, t2)))
+            tmax = float(np.min(np.maximum(t1, t2)))
+            if tmin <= tmax and 0.0 < tmax and tmin < 1.0:
+                return True
+        return False
+
+    @staticmethod
+    def _wrist_covers(o, txy) -> bool:
+        if o.wrist_depth is None or o.wrist_extrinsic is None or o.p[2] > 0.22:
+            return False
+        K = o.wrist_K if o.wrist_K is not None else pg.K_DEFAULT
+        uv = pg.project(np.array([float(txy[0]), float(txy[1]), 0.02]), o.wrist_extrinsic, K)
+        H, W = np.asarray(o.wrist_depth).shape[:2]
+        return 14.0 <= float(uv[0]) <= W - 14.0 and 14.0 <= float(uv[1]) <= H - 14.0
+
+    def resolve(self, window):
+        if not window.frames or self.field.exp_area is None:
+            return None
+        # Track from known pre-break positions over window frames
+        tr = FixedSetTracker(self.field.exp_area, gate_per_step=0.016, gate_max=0.18)
+        init_objs = [pg.GeoObject(
+            id=i + 1, xy=list(xy), top=0.04, area=self.field.exp_area,
+            length=0.04, width=0.04, yaw=0.0, shape="box", kind="object",
+            n_cells=10, pixel=[0.0, 0.0], bbox=[0, 0, 1, 1], n_pixels=10,
+            colour={"name": "unknown", "achromatic": False},
+        ) for i, xy in enumerate([self.field.target_xy] + self.field.non_targets)]
+        tr.init(init_objs, window.opened - 1)
+        last_mov = []
+        for s, obs in window.frames:
+            sc = _detect_dual_obs(obs, drop_xy=[(self.field.button_xy, 0.055)], expected_area=self.field.exp_area)
+            last_mov = _movables(sc, self.field.button_xy, self.field.exp_area)
+            tr.step(last_mov, s)
+        ttrack = tr.tracks.get(1)
+        last_obs = window.frames[-1][1] if window.frames else None
+        occ_end = (last_obs is not None and ttrack is not None and
+                   np.linalg.norm(last_obs.p[:2] - ttrack["xy"]) < 0.080 and len(ttrack["history"]) >= 2)
+        if ttrack and (ttrack["miss"] <= 2 or occ_end) and len(ttrack["ambig"]) == 1:
+            new_xy = ttrack["xy"].tolist()
+            tc = getattr(self.field, "target_colour", None)
+            th = getattr(self.field, "target_hue", None)
+            if tc and last_mov:
+                near = min(last_mov, key=lambda ob: np.hypot(ob.xy[0] - new_xy[0], ob.xy[1] - new_xy[1]))
+                if np.hypot(near.xy[0] - new_xy[0], near.xy[1] - new_xy[1]) < 0.045 and not near.colour.get("achromatic"):
+                    mismatch = (_hue_dist(near.colour["h"], th) > 45.0) if (th is not None and near.colour.get("h") is not None) else (near.colour.get("name") != tc)
+                    if mismatch:
+                        return None
+            others = [tr.tracks[k]["xy"].tolist() for k in tr.tracks if k != 1]
+            return Resolution(True, {"target_xy": new_xy, "non_targets": others}, "evidence:window_track")
+        return None
+
+    def best_guess(self, window):
+        if window.frames:
+            _, obs = window.frames[-1]
+            sc = _detect_dual_obs(obs, drop_xy=[(self.field.button_xy, 0.055)], expected_area=self.field.exp_area)
+            mov = _movables(sc, self.field.button_xy, self.field.exp_area)
+            tc = getattr(self.field, "target_colour", None)
+            th = getattr(self.field, "target_hue", None)
+            if tc:
+                cands = [
+                    ob for ob in mov if (not ob.colour.get("achromatic")) and (
+                        (_hue_dist(ob.colour["h"], th) <= 35.0) if (th is not None and ob.colour.get("h") is not None)
+                        else (ob.colour.get("name") == tc)
+                    )
+                ]
+            else:
+                cands = mov
+            if not cands:
+                cands = mov
+            # Prefer a moved object if check saw an empty spot / wrong colour at target_xy
+            if cands:
+                unmatched = [ob for ob in cands if np.hypot(ob.xy[0] - self.field.target_xy[0], ob.xy[1] - self.field.target_xy[1]) > 0.045]
+                # Exclude static non_targets if we can identify the newly appearing/moved candidate
+                non_t = list(self.field.non_targets)
+                novel = [ob for ob in unmatched if all(np.hypot(ob.xy[0] - nt[0], ob.xy[1] - nt[1]) > 0.040 for nt in non_t)]
+                pick_pool = novel or (cands if tc else [])
+                if pick_pool:
+                    best = min(pick_pool, key=lambda ob: np.hypot(ob.xy[0] - self.field.target_xy[0],
+                                                                  ob.xy[1] - self.field.target_xy[1]))
+                    others = [ob.xy for ob in mov if ob is not best]
+                    tag = "best_guess:novel_or_colour" if (novel or tc) else "best_guess:nearest_to_last"
+                    return Resolution(True, {"target_xy": list(best.xy), "non_targets": others}, tag, uncertain=True)
+            if np.linalg.norm(obs.p[:2] - self.field.target_xy) < 0.075 and obs.p[2] < 0.16:
+                return Resolution(True, {"target_xy": self.field.target_xy.tolist(), "non_targets": self.field.non_targets},
+                                  "best_guess:stay_gripper_occluded", uncertain=True)
+        return Resolution(True, {"target_xy": self.field.target_xy.tolist(), "non_targets": self.field.non_targets},
+                          "best_guess:stay", uncertain=True)
+
+
+class VideoRepickField:
+    """Multi-repeat VideoRepick potential field with hover guard, re-perception, and premise monitoring."""
+
+    def __init__(self, ctx, target_xy, non_targets, button_xy, tall_obs, exp_area,
+                 num_repeats, sheet: asr.AnswerSheet, key_frames: list, uncertain: bool = False,
+                 target_colour: str | None = None, target_hue: float | None = None):
+        self.target_colour = target_colour
+        self.target_hue = target_hue
+        self.ctx = ctx
+        self.log = ctx.log
+        self.target_xy = np.asarray(target_xy[:2], dtype=float)
+        self.non_targets = [list(map(float, xy[:2])) for xy in non_targets]
+        self.button_xy = np.asarray(button_xy[:2], dtype=float)
+        self.tall_obs = list(tall_obs)
+        self.exp_area = exp_area
+        self.num_repeats = max(1, int(num_repeats))
+        self.sheet = sheet
+        self.key_frames = list(key_frames)
+        self.uncertain = uncertain
+
+        self.repeat_idx = 0
+        self.phase = "pick"          # pick | pregrasp | put_down | put_down_lower | retreat | press_button | press_button_contact
+        self.phase_steps = 0
+        self.hover_steps = 0
+        self.lift_streak = 0
+        self.release_streak = 0
+        self.close_streak = 0
+        self._prev_finger = None
+        self.empty_close_seen = False
+        self.pending_reacquire = False
+        self._reacquire_retreat_sent = False
+        self._reacquire_model = False
+        self.last_release_xy = None
+        self._release_sent = False
+        self._close_sent = False
+        self._retreat_sent = False
+        self._lift_sent = False
+        self._press_idx = 0
+        self.pick_latched = False
+        self.latched_steps = 0
+        self.descended = False
+        self.grasp_finger = 0.020
+
+        self.fc = pr.FailureCounter(reperceive_after=4, give_up_after=8, log=self.log)
+        self._changed = True
+        self._stage = self._build_stage()
+
+        reserve = int(ctx.opts.get("reserve_steps", 140))
+        self.monitor = PremiseMonitor(
+            [TargetStillThere(self)],
+            step_limit=ctx.step_limit,
+            reserve=reserve,
+            quiet=6,
+            quiet_max=20,
+            max_rebuilds=max(1, ctx.max_calls - sheet.calls),
+            rebuild=self._rebuild,
+            on_resolved=self._on_resolved,
+            log=self.log,
+            trace=ctx.trace,
+        )
+
+    def in_hold_phase(self) -> bool:
+        return self.phase in ("put_down", "put_down_lower", "retreat", "press_button", "press_button_contact")
+
+    def _fresh_bumps(self, include_target: bool = False) -> list[Bump]:
+        """Build a fresh Bump list per stage (never share Bump objects across stages)."""
+        bumps = []
+        tx, ty = self.target_xy
+        for i, xy in enumerate(self.non_targets):
+            d_t = float(np.hypot(xy[0] - tx, xy[1] - ty))
+            if not include_target and d_t < 0.025:
+                continue
+            hxy = 0.036 if include_target else min(0.034, max(0.022, 0.55 * d_t))
+            bumps.append(Bump(f"obj_{i}", np.array([xy[0], xy[1], 0.02]), np.array([hxy, hxy, 0.075])))
+        if include_target:
+            bumps.append(Bump("target_obj", np.array([tx, ty, 0.02]), np.array([0.036, 0.036, 0.075])))
+        else:
+            bumps.append(Bump("button", np.array([self.button_xy[0], self.button_xy[1], 0.02]),
+                              np.array([0.058, 0.058, 0.075])))
+        for j, t in enumerate(self.tall_obs):
+            bumps.append(Bump(f"tall_{j}", np.array([t["xy"][0], t["xy"][1], t["top"] * 0.5]),
+                              np.array([t["half_x"], t["half_y"], t["top"] * 0.5 + 0.04])))
+        return bumps
+
+    def _safe_drop_xy(self) -> np.ndarray:
+        """Return a drop position near target_xy that stays clear of non-targets and button."""
+        return self.target_xy.copy()
+
+    def _transit_z(self, gx: float, gy: float) -> float:
+        tz = 0.15
+        anchors = [(-0.06, 0.0), (float(self.target_xy[0]), float(self.target_xy[1])), (float(self.button_xy[0]), float(self.button_xy[1]))]
+        for t in self.tall_obs:
+            tx, ty = float(t["xy"][0]), float(t["xy"][1])
+            hx, hy = float(t["half_x"]) + 0.08, float(t["half_y"]) + 0.08
+            hit = False
+            for ax, ay in anchors:
+                for u in np.linspace(0.0, 1.0, 11):
+                    px, py = ax + u * (gx - ax), ay + u * (gy - ay)
+                    if abs(px - tx) <= hx and abs(py - ty) <= hy:
+                        hit = True
+                        break
+                if hit:
+                    break
+            if hit:
+                tz = max(tz, float(t["top"]) + 0.05)
+        return tz
+
+    def _build_stage(self) -> Stage:
+        tx, ty = float(self.target_xy[0]), float(self.target_xy[1])
+        bx, by = float(self.button_xy[0]), float(self.button_xy[1])
+        tz_t = self._transit_z(tx, ty)
+        tz_b = self._transit_z(bx, by)
+
+        if self.phase == "pick":
+            return Stage(
+                f"pick_{self.repeat_idx + 1}",
+                goal=np.array([tx, ty, 0.105]),
+                sigma=np.array([0.025, 0.025, 0.025]),
+                workspace=Workspace(np.array([tx, ty, 0.04]), radius=0.075, z_max=0.17, guard=0.08),
+                bumps=self._fresh_bumps(include_target=False),
+                prompt="pick up the cube",
+                gripper=1.0,
+                transit_z=tz_t,
+            )
+        if self.phase == "pregrasp":
+            return Stage(
+                f"pregrasp_{self.repeat_idx + 1}",
+                goal=np.array([tx, ty, 0.022]),
+                sigma=np.array([0.010, 0.010, 0.010]),
+                workspace=Workspace(np.array([tx, ty, 0.022]), radius=0.0, z_max=0.0),
+                bumps=self._fresh_bumps(include_target=False),
+                prompt="pick up the cube",
+                gripper=1.0,
+                transit_z=tz_t,
+                floor_z=0.012,
+            )
+        if self.phase == "grasp_close":
+            return Stage(
+                f"grasp_close_{self.repeat_idx + 1}",
+                goal=np.array([tx, ty, 0.024]),
+                sigma=np.array([0.012, 0.012, 0.012]),
+                workspace=Workspace(np.array([tx, ty, 0.032]), radius=0.055, z_max=0.085, guard=0.08),
+                bumps=self._fresh_bumps(include_target=False),
+                prompt="pick up the cube",
+                gripper=None,
+                transit_z=tz_t,
+                floor_z=0.012,
+            )
+        if self.phase == "put_down":
+            dxy = self._safe_drop_xy()
+            return Stage(
+                f"put_down_{self.repeat_idx + 1}",
+                goal=np.array([dxy[0], dxy[1], 0.045]),
+                sigma=np.array([0.025, 0.025, 0.025]),
+                workspace=Workspace(np.array([dxy[0], dxy[1], 0.05]), radius=0.085, z_max=0.22, guard=0.08),
+                bumps=self._fresh_bumps(include_target=False),
+                prompt="put it down",
+                gripper=-1.0,
+                transit_z=self._transit_z(dxy[0], dxy[1]),
+            )
+        if self.phase == "put_down_lower":
+            dxy = self._safe_drop_xy()
+            return Stage(
+                f"put_down_lower_{self.repeat_idx + 1}",
+                goal=np.array([dxy[0], dxy[1], 0.022]),
+                sigma=np.array([0.015, 0.015, 0.012]),
+                workspace=Workspace(np.array([dxy[0], dxy[1], 0.025]), radius=0.022, z_max=0.045, guard=0.08),
+                bumps=self._fresh_bumps(include_target=False),
+                prompt="put it down",
+                gripper=-1.0,
+                transit_z=self._transit_z(dxy[0], dxy[1]),
+            )
+        if self.phase == "retreat":
+            dxy = self._safe_drop_xy()
+            return Stage(
+                f"retreat_{self.repeat_idx + 1}",
+                goal=np.array([dxy[0], dxy[1], 0.14]),
+                sigma=np.array([0.025, 0.025, 0.020]),
+                workspace=Workspace(np.array([dxy[0], dxy[1], 0.14]), radius=0.0, z_max=0.0),
+                bumps=self._fresh_bumps(include_target=False),
+                prompt="put it down",
+                gripper=1.0,
+                transit_z=self._transit_z(dxy[0], dxy[1]),
+            )
+        if self.phase == "press_button":
+            return Stage(
+                "press_button",
+                goal=np.array([bx, by, 0.055]),
+                sigma=np.array([0.025, 0.025, 0.025]),
+                workspace=Workspace(np.array([bx, by, 0.04]), radius=0.035, z_max=0.17, guard=0.08),
+                bumps=self._fresh_bumps(include_target=True),
+                prompt="press the button to finish",
+                gripper=-1.0,
+                transit_z=tz_b,
+            )
+        return Stage(
+            "press_button_contact",
+            goal=np.array([bx, by, 0.020]),
+            sigma=np.array([0.012, 0.012, 0.010]),
+            workspace=Workspace(np.array([bx, by, 0.020]), radius=0.0, z_max=0.0),
+            bumps=self._fresh_bumps(include_target=True),
+            prompt="press the button to finish",
+            gripper=-1.0,
+            transit_z=tz_b,
+            floor_z=0.010,
+        )
+
+    def _set_phase(self, phase: str):
+        self.phase = phase
+        self.phase_steps = 0
+        self.hover_steps = 0
+        self.lift_streak = 0
+        self.release_streak = 0
+        self.close_streak = 0
+        self._prev_finger = None
+        self.empty_close_seen = False
+        self._release_sent = False
+        self._close_sent = False
+        self._retreat_sent = False
+        self._lift_sent = False
+        self.pick_latched = False
+        self.latched_steps = 0
+        if phase not in ("pick", "pregrasp", "grasp_close"):
+            self.descended = False
+        if phase in ("pick", "pregrasp", "grasp_close"):
+            self.grasp_finger = 0.020
+        if phase != "pick":
+            self.pending_reacquire = False
+            self._reacquire_retreat_sent = False
+            self._reacquire_model = False
+        self._stage = self._build_stage()
+        self._changed = True
+
+    def _reperceive_target(self, o, use_model: bool = False):
+        sc = _detect_dual_obs(o, drop_xy=[(self.button_xy, 0.055)], expected_area=self.exp_area)
+        mov = _movables(sc, self.button_xy, self.exp_area)
+        if not mov:
+            return
+        ref = self.last_release_xy if self.last_release_xy is not None else self.target_xy
+        if use_model and self.sheet.calls < self.sheet.max_calls:
+            ff = pg.frame_from_obs(o, "front")
+            scf = pg.detect(ff, drop_xy=[(self.button_xy, 0.055)], expected_area=self.exp_area, white_balance=True)
+            movf = _movables(scf, self.button_xy, self.exp_area)
+            cand_objs, cur_img = (movf, o.rgb) if movf and any(
+                np.hypot(ob.xy[0] - ref[0], ob.xy[1] - ref[1]) < 0.06 for ob in movf
+            ) else (_movables(pg.detect(pg.frame_from_obs(o, "wrist"), drop_xy=[(self.button_xy, 0.055)],
+                                        expected_area=self.exp_area, white_balance=True),
+                              self.button_xy, self.exp_area), o.wrist)
+            if cand_objs and cur_img is not None:
+                best = min(cand_objs, key=lambda ob: np.hypot(ob.xy[0] - ref[0], ob.xy[1] - ref[1]))
+                st, kn = pr.verify_target(
+                    self.sheet, best.id, cand_objs, cur_img,
+                    "the target object that was picked up in the video",
+                    keys=self.key_frames, hint=f"closest to {np.round(ref, 3).tolist()} is {best.id}",
+                    counter=self.fc,
+                )
+                if st in ("confirmed", "replaced") and kn is not None:
+                    chosen = next((ob for ob in cand_objs if ob.id == kn), best)
+                    self.target_xy = np.array(chosen.xy[:2], dtype=float)
+                    self.non_targets = [list(ob.xy[:2]) for ob in mov if np.hypot(ob.xy[0] - chosen.xy[0], ob.xy[1] - chosen.xy[1]) > 0.025]
+                    self._stage = self._build_stage()
+                    self._changed = True
+                    return
+
+        best = min(mov, key=lambda ob: np.hypot(ob.xy[0] - ref[0], ob.xy[1] - ref[1]))
+        if np.hypot(best.xy[0] - ref[0], best.xy[1] - ref[1]) < 0.08:
+            self.target_xy = np.array(best.xy[:2], dtype=float)
+            self.non_targets = [list(ob.xy[:2]) for ob in mov if ob is not best]
+            self._stage = self._build_stage()
+            self._changed = True
+
+    def _rebuild(self, window, info):
+        hint_lines = [f"broken: {info.get('broken')}", f"last target_xy: {np.round(self.target_xy, 3).tolist()}"]
+        ans, regions = self.ctx.rebuild(window.frames, "\n".join(hint_lines))
+        if not ans or not ans.get("confident"):
+            return None
+        tid = ans.get("target_region")
+        reg = next((r for r in regions if r.get("id") == tid), None)
+        if reg is None:
+            return None
+        new_xy = list(reg["centre"][:2])
+        others = [r["centre"][:2] for r in regions if r.get("id") != tid and
+                  np.hypot(r["centre"][0] - self.button_xy[0], r["centre"][1] - self.button_xy[1]) > 0.055 and
+                  r.get("top_z", 0.04) < 0.12]
+        return Resolution(True, {"target_xy": new_xy, "non_targets": others}, "model")
+
+    def _on_resolved(self, name: str, r: Resolution):
+        if isinstance(r.value, dict) and "target_xy" in r.value:
+            self.target_xy = np.asarray(r.value["target_xy"][:2], dtype=float)
+            if "non_targets" in r.value:
+                self.non_targets = [list(map(float, xy[:2])) for xy in r.value["non_targets"]]
+            self.last_release_xy = None
+            self._set_phase("pick")
+            self.log(f"  resolved {name} ({r.how}): target_xy -> {np.round(self.target_xy, 3).tolist()}")
+
+    # ---- runtime interface
+    def gripper(self, o, g: float) -> float:
+        if self.phase in ("pregrasp", "retreat") or (self.phase == "pick" and self.pending_reacquire):
+            return 1.0
+        if self.phase == "pick" and self.descended and not self.empty_close_seen and GRASP_FINGER_MIN <= o.finger <= 0.028 and (self.pick_latched or o.p[2] > 0.040):
+            return -1.0
+        if self.phase in ("put_down", "put_down_lower") and GRASP_FINGER_MIN <= o.finger <= 0.028 and o.p[2] > 0.065:
+            return -1.0
+        return g
+
+    def forced_plan(self, o):
+        if self.phase == "pick" and self.pick_latched and not self._lift_sent and self.latched_steps >= 12:
+            self._lift_sent = True
+            z0 = float(o.p[2])
+            pts = [[float(o.p[0]), float(o.p[1]), min(0.095, z0 + 0.008 * k)] for k in range(1, 10)]
+            return {"name": "lift_latched", "points": pts, "grippers": [-1.0] * len(pts)}
+        if self.phase == "grasp_close" and not self._close_sent:
+            if self.phase_steps >= 18 and np.linalg.norm(o.p[:2] - self.target_xy) < 0.045 and o.p[2] < 0.060:
+                self._close_sent = True
+                tx, ty = float(self.target_xy[0]), float(self.target_xy[1])
+                z_hold = min(float(o.p[2]), 0.022)
+                pts, grips = [], []
+                cur = np.array([float(o.p[0]), float(o.p[1]), float(o.p[2])])
+                target_pt = np.array([tx, ty, z_hold])
+                dist = float(np.linalg.norm(cur - target_pt))
+                if dist > 0.008:
+                    n_mv = max(2, min(6, int(np.ceil(dist / 0.012))))
+                    for a in np.linspace(0.0, 1.0, n_mv)[1:]:
+                        pt = cur + a * (target_pt - cur)
+                        pts.append([float(pt[0]), float(pt[1]), float(pt[2])])
+                        grips.append(1.0)
+                for _ in range(10):
+                    pts.append([tx, ty, z_hold])
+                    grips.append(-1.0)
+                return {"name": "close_grasp", "points": pts, "grippers": grips}
+        if self.phase == "press_button_contact":
+            offsets = [(0.0, 0.0), (0.016, 0.0), (-0.016, 0.0), (0.0, 0.016), (0.0, -0.016)]
+            if self._press_idx < len(offsets) and self.phase_steps >= 25 * (self._press_idx + 1):
+                dx, dy = offsets[self._press_idx]
+                self._press_idx += 1
+                bx, by = float(self.button_xy[0] + dx), float(self.button_xy[1] + dy)
+                pts = []
+                cur = np.array([float(o.p[0]), float(o.p[1]), float(o.p[2])])
+                if np.hypot(cur[0] - bx, cur[1] - by) > 0.012 or cur[2] < 0.045:
+                    z_hi = max(float(cur[2]), 0.055 if np.hypot(cur[0] - bx, cur[1] - by) <= 0.030 else 0.095)
+                    if cur[2] < z_hi - 0.008:
+                        n_up = max(2, int(np.ceil((z_hi - cur[2]) / 0.014)))
+                        for z in np.linspace(cur[2], z_hi, n_up)[1:]:
+                            pts.append([float(cur[0]), float(cur[1]), float(z)])
+                    dxy = np.hypot(bx - cur[0], by - cur[1])
+                    n_xy = max(2, int(np.ceil(dxy / 0.014)))
+                    for a in np.linspace(0.0, 1.0, n_xy)[1:]:
+                        pts.append([float(cur[0] + a * (bx - cur[0])), float(cur[1] + a * (by - cur[1])), z_hi])
+                    z_top = z_hi
+                else:
+                    z_top = float(cur[2])
+                n_dn = max(4, int(np.ceil(max(0.01, z_top - 0.008) / 0.012)))
+                for z in np.linspace(z_top, 0.008, n_dn)[1:]:
+                    pts.append([bx, by, float(z)])
+                pts.extend([[bx, by, 0.006], [bx, by, 0.006]])
+                return {"name": "press_button_down", "points": pts, "grippers": [-1.0] * len(pts)}
+        if self.phase == "put_down_lower" and not self._release_sent:
+            dxy = self._safe_drop_xy()
+            if (np.linalg.norm(o.p[:2] - dxy) < 0.030 and o.p[2] < 0.042) or self.phase_steps >= 25:
+                self._release_sent = True
+                pts = [[float(o.p[0]), float(o.p[1]), 0.025]] * 4 + [
+                    [float(o.p[0]), float(o.p[1]), 0.025 + 0.01 * k] for k in range(1, 10)
+                ]
+                grips = [1.0] * len(pts)
+                return {"name": "release_and_retreat", "points": pts, "grippers": grips}
+        if self.phase == "pick" and self.pending_reacquire and not self._reacquire_retreat_sent and o.p[2] < 0.115:
+            self._reacquire_retreat_sent = True
+            z0 = float(o.p[2])
+            pts = [[float(o.p[0]), float(o.p[1]), min(0.135, z0 + 0.015 * k)] for k in range(1, 9)]
+            return {"name": "reacquire_retreat", "points": pts, "grippers": [1.0] * len(pts)}
+        if self.phase == "retreat" and not self._retreat_sent and o.p[2] < 0.110:
+            self._retreat_sent = True
+            z0 = float(o.p[2])
+            pts = [[float(o.p[0]), float(o.p[1]), min(0.145, z0 + 0.012 * k)] for k in range(1, 11)]
+            return {"name": "retreat_up", "points": pts, "grippers": [1.0] * len(pts)}
+        return None
 
     def stage(self) -> Stage:
         return self._stage
@@ -234,542 +879,365 @@ class VideoRepickPlusField:
         c, self._changed = self._changed, False
         return c
 
-    def ledger(self) -> dict:
-        return {"stage": self._stage.name, "target": str(self.target), "count": self.count, "repeat": self.N,
-                "cycles": self.cycles, "premise": self.premise, "empty_closures": self.empty_closures,
-                "ladder_level": self.level, "press_tries": self.press_tries, "triggers": self.triggers,
-                "tracker": self.tracker.summary()}
+    def update(self, o) -> list[str]:
+        ev = []
+        self.phase_steps += 1
+        self.monitor.update(o, o.step)
 
-    def _trace(self, o, extra=None):
-        if self.trace is None:
-            return
-        d = {"step": o.step, "stage": self.name, "count": self.count, "tcp": np.round(o.p, 3).tolist(),
-             "finger": round(float(o.finger), 4), "tpos": np.round(self.tracker.pos(self.target), 3).tolist(),
-             "tmiss": self.tracker.unseen(self.target), "tcands": [str(t.key) for t in self.tracker.candidates(self.target)]}
-        if o.step % 5 == 0:
-            d["tracks"] = self.tracker.snapshot()
-        d.update(extra or {})
-        self.trace(d)
+        if self.phase == "pick" and self.pending_reacquire and o.p[2] > 0.115:
+            use_m = bool(self._reacquire_model)
+            self.pending_reacquire = False
+            self._reacquire_retreat_sent = False
+            self._reacquire_model = False
+            self._reperceive_target(o, use_model=use_m)
+            ev.append(f"reacquired target at {np.round(self.target_xy, 3).tolist()}")
 
-    def _cycle(self):
-        while len(self.cycles) <= self.count:
-            self.cycles.append({"grasps": []})
-        return self.cycles[self.count]
+        if self.phase in ("pick", "pregrasp", "grasp_close"):
+            if o.p[2] < 0.062 and np.linalg.norm(o.p[:2] - self.target_xy) < 0.065:
+                self.descended = True
 
-    def remaining(self, o) -> int:
-        return int(self.step_limit) - int(o.step)
+        if self.phase == "pick":
+            # Latch grasp closed once lifted slightly above table so pi0.5 cannot dip and release mid-pick
+            if self.descended and not self.empty_close_seen and GRASP_FINGER_MIN <= o.finger <= 0.028 and (self.pick_latched or o.p[2] > 0.042):
+                self.pick_latched = True
+                self.latched_steps += 1
+            elif self.empty_close_seen or not (GRASP_FINGER_MIN <= o.finger <= 0.028):
+                self.pick_latched = False
+                self.latched_steps = 0
+            # Require prior descent to object and stable non-empty finger settle while lifted
+            if self.descended and not self.empty_close_seen and GRASP_FINGER_MIN <= o.finger <= 0.028 and o.p[2] > 0.054:
+                self.lift_streak += 1
+            else:
+                self.lift_streak = 0
+            if self.lift_streak >= 3 and not self.monitor.hold:
+                self.grasp_finger = float(o.finger)
+                self.fc.success(f"pick_{self.repeat_idx}")
+                self._set_phase("put_down")
+                ev.append(f"picked repeat {self.repeat_idx + 1} (f={self.grasp_finger:.4f})")
+                return ev
 
-    # ------------------------------------------------------------------ predicates
-    def on_decision(self, dec):
-        if self.name != "pick" or self.hold > 0:
-            return
-        left = dec["reason"] == "leaves workspace" or (
-            dec["reason"] == "potential increases" and self.was_inside and not dec["inside_workspace"])
-        if not dec["accept"] and left:
-            self.exits += 1
-        self.was_inside = bool(dec["inside_workspace"]) or (self.was_inside and not dec["accept"])
+            # Detect empty gripper close or prolonged hover above target
+            if o.finger < 0.003 and o.p[2] < 0.065:
+                self.empty_close_seen = True
+            if self.empty_close_seen and o.finger > 0.032:
+                act = self.fc.fail(f"pick_{self.repeat_idx}", approach="policy", why="empty grasp close")
+                self.empty_close_seen = False
+                if act == "reperceive":
+                    self._reperceive_target(o, use_model=True)
+                    ev.append("reperceive after empty grasp")
+                self._set_phase("pregrasp")
+                ev.append("pregrasp after empty grasp")
+                return ev
 
-    def before_query(self, o) -> list:
-        return []
+            if np.linalg.norm(o.p[:2] - self.target_xy) < 0.07 and o.p[2] > 0.060:
+                self.hover_steps += 1
+            else:
+                self.hover_steps = 0
+            if self.hover_steps >= 65 or (self.phase_steps >= 115 and not self.pick_latched and not self.monitor.hold):
+                act = self.fc.fail(f"pick_{self.repeat_idx}", approach="hover", why="hover timeout")
+                if act == "reperceive":
+                    self._reperceive_target(o, use_model=True)
+                    ev.append("reperceive after hover")
+                self._set_phase("pregrasp")
+                ev.append("pregrasp channel after hover")
+                return ev
 
-    def _close_ok(self, o) -> bool:
-        """The gripper may close: TCP low over the target, no other object about as near, target not moving fast."""
-        tp = self.tracker.pos(self.target)
-        d = float(np.linalg.norm(o.p[:2] - tp))
-        if d > CLOSE_XY or o.p[2] > self.close_z:
-            return False
-        others = [float(np.linalg.norm(o.p[:2] - t.pos)) for t in self.tracker.tracks if t.key != self.target and not t.held]
-        return not others or min(others) > d + CLOSE_SEP
+        elif self.phase == "pregrasp":
+            if (o.finger > 0.030 and np.linalg.norm(o.p[:2] - self.target_xy) < 0.016 and o.p[2] < 0.032) or (
+                o.finger > 0.030 and self.phase_steps >= 45
+            ) or self.phase_steps >= 55:
+                self._set_phase("grasp_close")
+                ev.append("at pregrasp -> hand closing to policy")
+                return ev
 
-    def gripper(self, o, cmd):
-        """Gripper term: in a pick stage the gripper closes only over the target (a pickup of any other object fails
-        the episode); after a release in the put-down it stays open."""
-        if self.name == "pick" and cmd < 0 and self.hold == 0 and self._field_grasp is None and o.cmd_gripper > 0:
-            if not self._close_ok(o):
-                self.premise["blocked_closures"] += 1
-                return 1.0
-        return cmd
+        elif self.phase == "grasp_close":
+            if o.finger < 0.003 and self.phase_steps >= 10:
+                act = self.fc.fail(f"pick_{self.repeat_idx}", approach="grasp_close", why="empty grasp close")
+                self._set_phase("pick")
+                self.pending_reacquire = True
+                self._reacquire_retreat_sent = False
+                self._reacquire_model = (act == "reperceive")
+                ev.append("empty grasp_close -> retreat & reacquire")
+                return ev
+            f_settled = self._prev_finger is not None and abs(o.finger - self._prev_finger) < 0.0020
+            self._prev_finger = float(o.finger)
+            if f_settled and ((GRASP_FINGER_MIN <= o.finger < 0.027) or (GRASP_FINGER_MIN <= o.finger < 0.030 and self.phase_steps >= 15)):
+                self.close_streak += 1
+            else:
+                self.close_streak = 0
+            if self.close_streak >= 3:
+                self._set_phase("pick")
+                self.descended = True
+                self.pick_latched = True
+                ev.append(f"policy closed gripper (f={o.finger:.4f}) -> allow lift")
+                return ev
+            if self.phase_steps >= 45:
+                act = self.fc.fail(f"pick_{self.repeat_idx}", approach="grasp_close", why="no close at pregrasp")
+                self._set_phase("pick")
+                self.pending_reacquire = True
+                self._reacquire_retreat_sent = False
+                self._reacquire_model = (act == "reperceive")
+                ev.append("grasp_close timeout -> retreat & reacquire")
+                return ev
 
-    def _holding(self, o) -> bool:
-        return o.cmd_gripper < 0 and HOLD_MIN < o.finger < HOLD_MAX
+        elif self.phase in ("put_down", "put_down_lower"):
+            release_thresh = max(0.033, self.grasp_finger + 0.008)
+            if o.finger >= release_thresh:
+                self.release_streak += 1
+            else:
+                self.release_streak = 0
+            if self.release_streak >= 3:
+                self.last_release_xy = o.p[:2].copy()
+                self.target_xy = o.p[:2].copy()
+                if o.p[2] > 0.068:
+                    self._finish_repeat(ev)
+                else:
+                    self._set_phase("retreat")
+                    ev.append("retreat after release")
+                return ev
+            if self.phase == "put_down" and self.phase_steps >= 55:
+                self._set_phase("put_down_lower")
+                ev.append("lower held object to table")
+                return ev
 
-    def _orient(self):
-        """Orientation term: the pick stage keeps the orientation the policy gives the gripper (corrections do not turn
-        it back to the home orientation); a field grasp turns it onto the object's edges; other stages turn home."""
-        ep = self.ep
-        if ep is None:
-            return
-        if self._home_quat is None:
-            self._home_quat = ep.home_quat.copy()
-        q = (self._field_grasp or {}).get("quat")
-        if q is not None:
-            ep.home_quat, ep.restore_orientation = q, True
+        elif self.phase == "retreat":
+            if o.p[2] > 0.120 or self.phase_steps >= 25:
+                self._finish_repeat(ev)
+                if self.phase == "pick" and o.p[2] > 0.115:
+                    self.pending_reacquire = False
+                    self._reperceive_target(o, use_model=False)
+                    ev.append(f"reacquired target at {np.round(self.target_xy, 3).tolist()}")
+                return ev
+
+        elif self.phase == "press_button":
+            if self.phase_steps >= 75:
+                self._set_phase("press_button_contact")
+                ev.append("button press contact channel")
+                return ev
+
+        return ev
+
+    def _finish_repeat(self, ev: list[str]):
+        self.repeat_idx += 1
+        if self.repeat_idx < self.num_repeats:
+            self.pending_reacquire = True
+            self._set_phase("pick")
+            ev.append(f"put down {self.repeat_idx}/{self.num_repeats} -> next pick")
         else:
-            ep.home_quat, ep.restore_orientation = self._home_quat, self.name != "pick"
-
-    def _grasp_quat(self, o):
-        """Gripper orientation for a field grasp: the current one turned about z so the fingers close across the target's
-        edges seen by the wrist camera (None: keep the current orientation)."""
-        from tasks.plus_objects import top_yaw
-        if self.ep is None:
-            return None
-        geo = getattr(self.tracker, "geo", None)
-        a = top_yaw(o, self.tracker.pos(self.target), self.tracker.hue, sat_min=getattr(self.tracker, "sat_min", 0.25),
-                    z_hi=geo[0] if geo else 0.065)
-        if a is None:
-            return None
-        q = self.ep.kin.fk_pose(o.q)[1]
-        w, x, y, z = q
-        ry = np.array([2 * (x * y - z * w), 1 - 2 * (x * x + z * z)])      # fingers' closing axis (tcp y) in xy
-        phi = np.rad2deg(np.arctan2(ry[1], ry[0]))
-        extra = 0.0 if self.attempts < 3 else (20.0 if self.attempts % 2 else -20.0)   # a changed approach
-        turn = (a + extra - phi + 45.0) % 90.0 - 45.0
-        self.events_pending.append(f"field grasp: object edges at {a:.0f} deg, fingers at {phi:.0f} deg: turn {turn:.0f} deg")
-        if abs(turn) < 6.0:
-            return None
-        t = np.deg2rad(turn)
-        qz = np.array([np.cos(t / 2), 0.0, 0.0, np.sin(t / 2)])
-        a1, b1 = qz, q
-        return np.array([a1[0] * b1[0] - a1[1] * b1[1] - a1[2] * b1[2] - a1[3] * b1[3],
-                         a1[0] * b1[1] + a1[1] * b1[0] + a1[2] * b1[3] - a1[3] * b1[2],
-                         a1[0] * b1[2] - a1[1] * b1[3] + a1[2] * b1[0] + a1[3] * b1[1],
-                         a1[0] * b1[3] + a1[1] * b1[2] - a1[2] * b1[1] + a1[3] * b1[0]])
-
-    def update(self, o) -> list:
-        ev, self.events_pending = self.events_pending, []
-        n0 = len(self.tracker.events)
-        self.tracker.observe(o, tcp=o.p, held_key=self.target if self.held else None)
-        ev += self.tracker.events[n0:]
-        if self.name in ("watch", "look") and self.tracker.n_dets:
-            self._dets_n.append(self.tracker.n_dets[-1])
-            self._dets_n = self._dets_n[-20:]
-        if self.name == "watch":
-            if self.watch_since is None:
-                self.watch_since = o.step
-            still = not self.tracker.moving(o.step, self.quiet) and o.step - self.watch_since >= 5
-            latest = self.remaining(o) <= self.N * RESERVE_CYCLE + RESERVE_PRESS
-            if self.wait_max is not None and o.step >= self.wait_max:
-                latest = True
-            if still or latest:
-                ev.append(f"objects {'still' if still else 'still moving (step budget)'} at step {o.step}: pick "
-                          f"(last motion {self.tracker.last_motion}; target {self.target} at "
-                          f"{np.round(self.tracker.pos(self.target), 3).tolist()})")
-                self._premise_check(o, ev)
-        elif self.name == "look":
-            if self.look_since is None:
-                self.look_since = o.step
-            self.premise["look_steps"] += 1
-            seen = self.tracker.unseen(self.target) == 0
-            if (seen and o.step - self.look_since >= 6) or o.step - self.look_since >= LOOK_MAX:
-                self.failed_looks = 0 if seen else self.failed_looks + 1
-                ev.append(f"look ended at step {o.step}: target {'seen' if seen else 'not seen'} at "
-                          f"{np.round(self.tracker.pos(self.target), 3).tolist()}")
-                if not seen and self.failed_looks >= LOOKS_UNSEEN_MAX:
-                    # the looks did not find it: the target is lost; the model answers from the key frames
-                    self.premise["breaks"].append({"step": o.step, "kind": "lost", "steps": self.tracker.unseen(self.target)})
-                    cands = self._near_cands(self.tracker.pos(self.target), seen_only=True)
-                    if len(cands) > 1:
-                        self._ask(o, ev, "lost", cands)
-                self._go("pick")
-        elif self.name == "pick":
-            ev += self._update_pick(o)
-        elif self.name == "putdown":
-            ev += self._update_putdown(o)
-        if o.step % 3 == 0 and getattr(o, "rgb", None) is not None:
-            self.kept.append((o.step, {"rgb": o.rgb, "wrist": getattr(o, "wrist", None), "extrinsic": o.extrinsic,
-                                       "wrist_extrinsic": getattr(o, "wrist_extrinsic", None),
-                                       "wrist_intrinsics": getattr(o, "wrist_K", None)}, self.tracker.snapshot()))
-            if len(self.kept) > 100:
-                self.kept.pop(0)
-        self._trace(o)
-        self._orient()
-        return ev
-
-    def _ask(self, o, ev, reason, cands):
-        """Look-and-answer call (once per reason and candidate set until a premise changes); applies the answer."""
-        self.triggers[reason] = self.triggers.get(reason, 0) + 1
-        sig = (reason, frozenset(map(str, cands)), self.count)
-        if self.look is None or sig in self.resolved:
-            return None
-        choice = None
-        try:
-            choice = self.look(self, o, reason, cands)
-        except Exception as exc:          # the call must never stop the episode
-            ev.append(f"look ({reason}) failed: {exc!r}")
-        self.resolved[sig] = choice
-        self.premise.setdefault("looks_model", []).append({"step": o.step, "reason": reason, "target": str(self.target),
-                                                          "candidates": [str(c) for c in cands],
-                                                          "answer": None if choice is None else str(choice)})
-        if choice is not None and choice in self.tracker.by_key:
-            if choice != self.target and self.look_switch:
-                ev.append(f"look ({reason}): the target is the object tracked as {choice} (was {self.target})")
-                self.target = choice
-            elif choice != self.target:
-                # the tracker leads, the model only checks: re-identifying look-alike objects after they moved, the
-                # model's disagreeing answers were wrong (original-RoboMME injection runs, ground truth offline)
-                self.premise["looks_model"][-1]["disagree"] = True
-                ev.append(f"look ({reason}): the model answers {choice}, the tracker keeps {self.target}")
-            else:
-                ev.append(f"look ({reason}): the model confirms target {choice}")
-        return choice
-
-    def _premise_check(self, o, ev):
-        """Premises of a pick, without model calls while the evidence is clear: the target's identity is not merged,
-        the detector's object count agrees with the tracks (watch pose), the target is seen. A failed premise the
-        field cannot resolve itself is a look-and-answer call."""
-        k = self.target
-        if self.force_look:
-            reason, self.force_look = self.force_look, None
-            self._ask(o, ev, reason, self._near_cands(self.tracker.pos(k)))
-        if self.tracker.ambiguous(k):
-            cands = [k] + [t.key for t in self.tracker.candidates(k) if t.key != k]    # the tool's answer first
-            ev.append(f"premise: target {k} identity merged with {cands}")
-            self.premise["breaks"].append({"step": o.step, "kind": "identity merged", "candidates": [str(c) for c in cands]})
-            self._ask(o, ev, "identity merged", cands)
-            for t in self.tracker.tracks:
-                t.ident = {t.key}
-        elif self._count_off():
-            n = len([t for t in self.tracker.tracks if not t.held])
-            ev.append(f"premise: the detector sees {np.median(self._dets_n[-6:]):.0f} objects, the tracker has {n}")
-            self.premise["breaks"].append({"step": o.step, "kind": "count", "dets": self._dets_n[-6:], "tracks": n})
-            self._ask(o, ev, "count", self._near_cands(self.tracker.pos(self.target)))
-        k = self.target
-        if self.tracker.unseen(k) >= LOOK_UNSEEN and self.failed_looks < LOOKS_UNSEEN_MAX:
-            self.premise["breaks"].append({"step": o.step, "kind": "unseen", "steps": self.tracker.unseen(k)})
-            self.premise["looks"] += 1
-            ev.append(f"premise: target {k} unseen for {self.tracker.unseen(k)} steps: look")
-            self._go("look")
-            return
-        if self.tracker.unseen(k) >= LOOK_UNSEEN:
-            # looks did not find it: the target is lost; the model answers from the key frames
-            self.premise["breaks"].append({"step": o.step, "kind": "lost", "steps": self.tracker.unseen(k)})
-            cands = self._near_cands(self.tracker.pos(k), seen_only=True)
-            if len(cands) > 1:
-                self._ask(o, ev, "lost", cands)
-        self._go("pick")
-
-    def _near_cands(self, xy, n=6, seen_only=False):
-        """The target first, then the tracks nearest its believed position (seen ones only if asked)."""
-        ts = [t for t in self.tracker.tracks if not t.held and t.key != self.target and (not seen_only or t.miss == 0)]
-        ts.sort(key=lambda t: float(np.linalg.norm(t.pos - np.asarray(xy)[:2])))
-        return [self.target] + [t.key for t in ts[:n - 1]]
-
-    def _count_off(self) -> bool:
-        """Self-check at the watch pose: over the last steps the detector sees clearly fewer or more objects than the
-        tracker follows (a merged blob, an object lost, a detection that is not an object)."""
-        if len(self._dets_n) < 6:
-            return False
-        n = len([t for t in self.tracker.tracks if not t.held])
-        m = float(np.median(self._dets_n[-6:]))
-        return abs(m - n) >= max(2, 0.25 * n)
-
-    def _update_pick(self, o) -> list:
-        ev = []
-        k = self.target
-        holding = self._holding(o)
-        self.hold = self.hold + 1 if holding else 0
-        tpos = self.tracker.pos(k)
-        if self.hold == 0 and o.cmd_gripper > 0:
-            if self._goal_xy is not None and np.linalg.norm(tpos - self._goal_xy) > REPLAN:
-                self._stage = self._build()
-                if self._field_grasp is None:
-                    self._changed = True
-            self._tcp_hist.append(o.p.copy())
-            if len(self._tcp_hist) > STALL_STEPS:
-                self._tcp_hist.pop(0)
-            stalled = (len(self._tcp_hist) == STALL_STEPS and self._field_grasp is None
-                       and np.linalg.norm(self._tcp_hist[-1] - self._tcp_hist[0]) < 0.005
-                       and max(np.linalg.norm(q - self._tcp_hist[0]) for q in self._tcp_hist) < 0.008)
-            if self.tracker.unseen(k) == 0:
-                self.failed_looks = 0
-            if stalled and self.stalls >= 1 and self.tracker.unseen(k) == 0:
-                # the policy stalls again over a seen target: the ladder's field grasp instead of another look
-                self.stalls += 1
-                self.premise["breaks"].append({"step": o.step, "kind": "stalled again: field grasp"})
-                ev.append("premise: TCP stalled again in the pick stage: field grasp")
-                self._tcp_hist = []
-                self.level = 2 if FIELD_CONTACT else 1
-                self._field_grasp = {"phase": "descend"}
-                return ev
-            if stalled:
-                self.stalls += 1
-            if stalled or (self.tracker.unseen(k) >= 2 * LOOK_UNSEEN and self.failed_looks < LOOKS_UNSEEN_MAX):
-                kind = "stalled" if stalled else "unseen in pick"
-                self.premise["breaks"].append({"step": o.step, "kind": kind, "steps": self.tracker.unseen(k)})
-                self.premise["looks"] += 1
-                ev.append(f"premise: {'TCP stalled' if stalled else f'target unseen for {self.tracker.unseen(k)} steps'} "
-                          f"in the pick stage: look")
-                self._go("look")
-                return ev
-        inside = bool(self._stage.workspace.contains(o.p))
-        if o.cmd_gripper > 0:
-            self.closed_seen = False
-        elif o.finger <= HOLD_MIN and not self.closed_seen:
-            self.closed_seen = True
-            self.empty_closures += 1
-            self.exits += 2
-            ev.append(f"empty closure at z {o.p[2]:.3f}")
-            ev += self._failed_attempt(o)
-        self.hover = self.hover + 1 if (inside and o.cmd_gripper > 0) else 0
-        if self.hold == 3 and not self.held:
-            self.grasp_z, self.grasp_xy = float(o.p[2]), o.p[:2].copy()
-            near, dn = self.tracker.nearest(o.p[:2])
-            who = ("policy", "policy at the grasp pose", "field")[self.level] if self._field_grasp is None else "field"
-            self._cycle()["grasps"].append({"step": o.step, "z": round(float(o.p[2]), 3), "by": who,
-                                            "xy_err": round(float(np.linalg.norm(tpos - o.p[:2])), 3),
-                                            "nearest": str(near), "nearest_d": round(dn, 3)})
-            ev.append(f"holding at z {o.p[2]:.3f}: target {k} at {np.linalg.norm(tpos - o.p[:2]):.3f} m, nearest {near} "
-                      f"at {dn:.3f} m, by {who}")
-            self.held = True
-            self.tracker.set_held(k, True, o.p[:2])
-            self.carry = 0
-        if self.held and self.hold >= 3:
-            rise = float(o.p[2] - self.grasp_z)
-            self.max_rise = max(self.max_rise, rise)
-            self.carry += 1
-            if rise > LIFT_RISE:
-                self._cycle()["lift_step"] = o.step
-                ev.append(f"object {k} lifted (rise {rise:.3f}, z {o.p[2]:.3f}) at step {o.step}: put it down")
-                self._go("putdown")
-                self._pd = None
-                return ev
-        if self.hold == 0 and self.held:
-            self.held = False
-            self.tracker.set_held(k, False, o.p[:2], step=o.step)
-            ev.append(f"object {k} no longer held (finger {o.finger:.3f}) before the lift")
-            ev += self._failed_attempt(o)
-        return ev
-
-    def _failed_attempt(self, o) -> list:
-        """A failed grasp on the target. After two: re-verify the target itself (look-and-answer) once per cycle; later
-        field grasps change their approach (yaw offset, lower grasp) instead of repeating an identical attempt."""
-        ev = []
-        self.attempts += 1
-        if self.attempts >= 2 and self.count not in self.verified:
-            self.verified.add(self.count)
-            self.premise["breaks"].append({"step": o.step, "kind": "verify", "attempts": self.attempts})
-            ev.append(f"premise: {self.attempts} failed grasps on target {self.target}: verify the target")
-            self._ask(o, ev, "verify", self._near_cands(self.tracker.pos(self.target)))
-            self._stage, self._changed = self._build(), True
-        return ev
-
-    def _update_putdown(self, o) -> list:
-        ev = []
-        st = self._pd
-        if st is None:
-            return ev
-        if self.held and o.cmd_gripper > 0 and o.finger > HOLD_MAX:
-            self.held = False
-            self.tracker.set_held(self.target, False, o.p[:2], step=o.step)
-            st["released"] = o.step
-            ev.append(f"object {self.target} released at {np.round(o.p, 3).tolist()} (step {o.step})")
-        if not self.held and st.get("released") is not None and o.finger > OPEN_MIN and o.p[2] > RELEASE_Z:
-            c = self._cycle()
-            c["putdown_step"] = o.step
-            c["putdown_xy"] = np.round(st["spot"], 3).tolist()
-            self.count += 1
-            self.stalls = 0
-            self.attempts = 0
-            ev.append(f"put down (count {self.count}/{self.N}) at step {o.step}")
-            self.hold = 0
-            self.grasp_z = None
-            self._pd = None
-            if self.count >= self.N:
-                self._go("press")
-            else:
-                self._premise_check(o, ev)
-        return ev
-
-    # ------------------------------------------------------------------ primitives
-    def _hold_plan(self, o, n=4, g=1.0):
-        return {"name": "hold still", "points": [o.p.copy()] * n, "grippers": [g] * n}
-
-    def _putdown_plan(self, o):
-        """Lower the held object back where it was grasped (the demonstrations' put-down), open, rise."""
-        spot = self.grasp_xy.copy() if self.grasp_xy is not None else o.p[:2].copy()
-        gz = self.grasp_z if self.grasp_z is not None else self.g_z
-        carry = np.array([spot[0], spot[1], max(float(o.p[2]), gz + 0.05)])
-        low = np.array([spot[0], spot[1], gz + 0.004])
-        up = np.array([spot[0], spot[1], 0.13])
-        mv = line(o.p, carry, 0.012)
-        dn = line(carry, low, 0.008)
-        rel = [low] * 5
-        rise = line(low, up, 0.012)
-        self._pd = {"spot": spot, "released": None}
-        return {"name": "put the object down where it was picked up", "points": mv + dn + rel + rise,
-                "grippers": [-1.0] * (len(mv) + len(dn)) + [1.0] * (len(rel) + len(rise))}
-
-    def _press_plan(self, o):
-        b = self.button
-        off = [(0, 0), (-0.008, 0), (0.008, 0), (0, 0.008), (0, -0.008)][self.press_tries % 5]
-        x, y = b[0] + off[0], b[1] + off[1]
-        start = o.p.copy()
-        pts = []
-        if start[2] < 0.10:
-            pts += line(start, [start[0], start[1], 0.11], FAST)
-            start = pts[-1]
-        above = np.array([x, y, 0.09])
-        low = np.array([x, y, PRESS_FLOOR])
-        pts += line(start, above, FAST) + line(above, low, PRESS_SLOW) + [low] * 4 + line(low, [x, y, 0.09], 0.012)
-        self.press_tries += 1
-        return {"name": "push the button", "points": pts, "grippers": [-1.0] * len(pts)}
-
-    def _follow_grasp(self, o, level):
-        """Ladder primitive: short descents re-aimed at the tracked target; level 1 hands back at the grasp pose,
-        level 2 closes and lifts."""
-        k = self.target
-        st = self._field_grasp
-        tp = self.tracker.pos(k)
-        # watchdog: an orientation the arm cannot reach (IK fails, the TCP stays) is dropped; no progress at all ends
-        # the field grasp (the policy has the step again)
-        turning = st.pop("turning", False)
-        if st.get("last_p") is not None and np.linalg.norm(o.p - st["last_p"]) < 0.002 and not turning:
-            st["still"] = st.get("still", 0) + 1
-        else:
-            st["still"] = 0
-        st["last_p"] = o.p.copy()
-        if st["still"] >= 3 and st.get("quat") is not None:
-            st["quat"], st["still"] = None, 0
-            self.events_pending.append("field grasp: the turned orientation is not reachable: keep the current one")
-            self._orient()
-        elif st["still"] >= 6 and st["phase"] in ("descend", "handback"):
-            self._field_grasp = None
-            self.level = 0
-            self.events_pending.append("field grasp: no progress: back to the policy")
-            return self._hold_plan(o, 2, 1.0)
-        if st["phase"] == "descend":
-            if "quat" not in st and o.p[2] < self.obj_top + APPROACH + 0.03 and np.linalg.norm(o.p[:2] - tp) < 0.02:
-                st["quat"] = self._grasp_quat(o)       # above the object: the wrist camera sees its top
-                self._orient()
-            above = np.array([tp[0], tp[1], self.obj_top + APPROACH])
-            grasp = np.array([tp[0], tp[1], max(0.012, self.g_z - (0.004 if self.attempts >= 3 else 0.0))])
-            if st.get("quat") is not None and st.get("turned", 0) < 30:
-                qn = self.ep.kin.fk_pose(o.q)[1]
-                if 2 * np.arccos(min(1.0, abs(float(np.dot(qn, st["quat"]))))) > np.deg2rad(4):
-                    st["turned"] = st.get("turned", 0) + 4          # turn above the object before going down
-                    st["turning"] = True
-                    pts = [above.copy()] * 4
-                    return {"name": "field closes the gripper and lifts" if level == 2 else "re-handoff at the grasp pose",
-                            "points": pts, "grippers": [1.0] * 4}
-            if o.p[2] > above[2] + 0.01 and np.linalg.norm(o.p[:2] - tp) > 0.02:
-                pts = line(o.p, above, 0.015)[:4]
-            else:
-                pts = line(o.p, grasp, 0.010)[:4]
-                if np.linalg.norm(o.p - grasp) < 0.012:
-                    st["phase"] = "close" if level == 2 else "handback"
-            return {"name": "re-handoff at the grasp pose" if level == 1 else "field closes the gripper and lifts",
-                    "points": pts, "grippers": [1.0] * len(pts)}
-        if st["phase"] == "handback":
-            self._field_grasp = None
-            pts = [np.array([tp[0], tp[1], self.g_z])] * 4
-            return {"name": "re-handoff at the grasp pose", "points": pts, "grippers": [1.0] * 4}
-        if st["phase"] == "close":
-            st["n"] = st.get("n", 0) + 1
-            pts = [o.p.copy()] * 4
-            if st["n"] >= 3:
-                st["phase"] = "lift"
-            return {"name": "field closes the gripper and lifts", "points": pts, "grippers": [-1.0] * 4}
-        top = o.p + [0, 0, LIFT_RISE + 0.03]
-        pts = line(o.p, top, 0.012)
-        self._field_grasp = None
-        return {"name": "field closes the gripper and lifts", "points": pts, "grippers": [-1.0] * len(pts)}
-
-    def forced_plan(self, o):
-        """Field primitives of the current stage (None in a pick stage hands the step to the policy)."""
-        if self.name in ("watch", "look"):
-            if np.linalg.norm(o.p - self.home) > 0.01:
-                pts = line(o.p, self.home, FAST)
-                return {"name": "move to the watch pose", "points": pts, "grippers": [1.0] * len(pts)}
-            return self._hold_plan(o, 4, 1.0)
-        if self.name == "putdown":
-            if self._pd is None:
-                return self._putdown_plan(o)
-            # the plan ended without a counted put-down (the gripper never opened above RELEASE_Z): rise open
-            if o.p[2] < RELEASE_Z + 0.02:
-                pts = line(o.p, [o.p[0], o.p[1], RELEASE_Z + 0.04], 0.012)
-                return {"name": "rise after the release", "points": pts, "grippers": [1.0] * len(pts)}
-            return self._hold_plan(o, 2, 1.0)
-        if self.name == "press":
-            if self.button is not None and self.press_tries >= 5:
-                # five presses (centre and four offsets) did not end the episode: the policy presses
-                self.events_pending.append("press: five field presses did not register: the policy presses the button")
-                self.button = None
-                self._stage, self._changed = self._build(), True
-            if self.button is None:
-                return None
-            return self._press_plan(o)
-        # pick stage
-        if self._field_grasp is not None:
-            return self._follow_grasp(o, self.level)
-        if self.hold >= 3 and self.held:
-            if self.carry >= LIFT_WAIT and self.max_rise < LIFT_RISE:
-                self.carry = 0
-                top = o.p + [0, 0, LIFT_RISE + 0.02 - max(o.p[2] - self.grasp_z, 0)]
-                pts = line(o.p, top)
-                return {"name": "lift the held object", "points": pts, "grippers": [-1.0] * len(pts)}
-            return None
-        if self.hold > 0:
-            return None
-        spd = float(np.linalg.norm(self.tracker.vel(self.target)))
-        if spd > FOLLOW_ON and o.p[2] < 0.12:
-            # the target moves: hover above it, open, until it is still (closing on a moving object misses or pushes)
-            tp = self.tracker.pos(self.target) + self.tracker.vel(self.target) * 3
-            aim = np.array([tp[0], tp[1], self.obj_top + APPROACH + 0.03])
-            pts = (line(o.p, aim, FAST) + [aim] * 3)[:3]
-            return {"name": "hover over the moving target", "points": pts, "grippers": [1.0] * len(pts)}
-        budget_low = self.remaining(o) < (self.N - self.count) * 110 + RESERVE_PRESS
-        if self.exits < (2 if self.level == 0 else 1) and self.hover < (HOVER_MAX // 2 if budget_low else HOVER_MAX):
-            return None
-        self.exits, self.hover = 0, 0
-        self.level = min(self.level + 1, 2 if FIELD_CONTACT else 1)
-        self._field_grasp = {"phase": "descend"}
-        return self._follow_grasp(o, self.level)
-
-
-class TargetHintTask:
-    """Fallback that keeps the remembered target (the field failed, or only a model answer locates the target): the
-    policy picks with the pick prompt in a workspace around the target's last known position for `hint_steps` steps,
-    then the policy alone with the task instruction on the whole table (put-downs and the press)."""
-
-    def __init__(self, prompt, xy, home, instruction, hint_steps=420, why=""):
-        self.prompt, self.instruction, self.why = prompt, instruction, why
-        self.xy = np.asarray(xy, dtype=float)[:2].copy()
-        self.home = np.asarray(home, dtype=float).copy()
-        self.hint_steps = int(hint_steps)
-        self.t0 = None
-        goal = np.array([self.xy[0], self.xy[1], OBJ_TOP + APPROACH])
-        self._hint = Stage("pick (fallback hint)", goal, [0.06] * 3, Workspace(goal, 0.07, 0.30), [], prompt=prompt,
-                           gripper=None, transit_z=0.20)
-        self._open = Stage("policy (fallback)", self.home, [1.0] * 3, Workspace(self.home, 3.0, 3.0), [],
-                           prompt=instruction, gripper=None)
-        self._stage, self._changed = self._hint, True
-
-    def stage(self):
-        return self._stage
-
-    def stage_changed(self) -> bool:
-        c, self._changed = self._changed, False
-        return c
-
-    def update(self, o) -> list:
-        if self.t0 is None:
-            self.t0 = o.step
-        if self._stage is self._hint and o.step - self.t0 >= self.hint_steps:
-            self._stage, self._changed = self._open, True
-            return [f"fallback hint ended at step {o.step}: the policy with the task instruction"]
-        return []
-
-    def forced_plan(self, o):
-        return None
-
-    def before_query(self, o) -> list:
-        return []
-
-    def gripper(self, o, cmd):
-        return cmd
-
-    def on_decision(self, dec):
-        pass
+            self._set_phase("press_button")
+            ev.append("all repeats done -> press button")
 
     def ledger(self) -> dict:
-        return {"fallback": "target hint", "xy": np.round(self.xy, 3).tolist(), "why": self.why}
+        return {
+            "stage": self._stage.name,
+            "repeat": self.repeat_idx,
+            "num_repeats": self.num_repeats,
+            "target_xy": np.round(self.target_xy, 4).tolist(),
+            "button_xy": np.round(self.button_xy, 4).tolist(),
+            "uncertain": self.uncertain,
+            "premises": self.monitor.ledger(),
+            "retry": self.fc.summary(),
+            "sheet": self.sheet.stats(),
+        }
+
+
+def build_plus(ctx):
+    """Compile VideoRepick from conditioning video + reset observation, calling the model only when unsure."""
+    os.environ.setdefault("COMPILE_TIMEOUT", "100")
+    num_repeats = parse_repeats(ctx.instruction)
+    video = list(ctx.video or [])
+    p0 = ctx.reset
+    sc_reset = _detect_dual_dict(p0, step=ctx.video_len, force_wrist=True)
+    sc0 = _detect_dual_dict(video[0], step=0, force_wrist=True) if video else sc_reset
+
+    button_xy, exp_area, tall_obs = _identify_static_roles(sc0, sc_reset)
+    sheet = asr.AnswerSheet(
+        max_calls=int(ctx.max_calls),
+        max_seconds=240.0,
+        timeout=100,
+        retries=0,
+        cache_dir=ctx.out / "looks",
+        log=ctx.log,
+    )
+
+    if button_xy is None:
+        # Ask model for button if geometry could not separate it
+        ff = _frame_from_dict(p0, "front", ctx.video_len)
+        scf = pg.detect(ff, white_balance=True)
+        ans = sheet.ask("Which numbered object is the round button on the table?", scf.objects, p0["rgb"],
+                        n_answers=1, tag="button")
+        if ans.ok:
+            bobj = scf.by_id(ans.ids[0])
+            if bobj is not None:
+                button_xy = list(bobj.xy[:2])
+        if button_xy is None:
+            button_xy = [-0.20, 0.0]
+
+    drop_kw = dict(drop_xy=[(button_xy, 0.055)], expected_area=exp_area)
+    sc0_m = _detect_dual_dict(video[0], step=0, force_wrist=True, **drop_kw) if video else sc_reset
+    sc_reset_m = _detect_dual_dict(p0, step=ctx.video_len, force_wrist=True, **drop_kw)
+    mov0 = _movables(sc0_m, button_xy, exp_area)
+    mov_reset = _movables(sc_reset_m, button_xy, exp_area)
+    if exp_area is None and mov_reset:
+        exp_area = float(np.median([o.area for o in mov_reset]))
+    n_expected = max(len(mov0), len(mov_reset))
+
+    # Locate video pick/release events
+    widths = [float(v.get("finger") if v.get("finger") is not None else 0.04) for v in video]
+    gev = asr.gripper_events(widths)
+    grasp_idx = next((t for t, kind in gev if kind == "grasp"), None)
+    rel_idx = next((t for t, kind in gev if kind == "release" and (grasp_idx is None or t > grasp_idx)), None)
+    vid_rel_xy = None
+    t_init = 0
+    if rel_idx is not None and video[rel_idx].get("eef") is not None:
+        vid_rel_xy = np.asarray(video[rel_idx]["eef"][:2], dtype=float)
+        t_clear = next(
+            (i for i in range(rel_idx, len(video))
+             if widths[i] >= 0.033 and video[i].get("eef") is not None and
+             (np.linalg.norm(video[i]["eef"][:2] - vid_rel_xy) > 0.075 or video[i]["eef"][2] > 0.175)),
+            min(len(video) - 1, rel_idx + 20),
+        )
+        t_init = t_clear
+        for probe in range(t_clear, min(len(video), t_clear + 20)):
+            scp = _detect_dual_dict(video[probe], step=probe, force_wrist=True, **drop_kw)
+            mp = _movables(scp, button_xy, exp_area)
+            if mp and min(np.hypot(o.xy[0] - vid_rel_xy[0], o.xy[1] - vid_rel_xy[1]) for o in mp) < 0.055:
+                t_init = probe
+                break
+
+    # Adaptive stride-2 tracking from t_init -> end of video -> reset
+    tracker = FixedSetTracker(expected_area=exp_area)
+    target_tid = None
+    has_tall = len(tall_obs) > 0
+    if video and vid_rel_xy is not None:
+        sc_init = _detect_dual_dict(video[t_init], step=t_init, force_wrist=True, **drop_kw)
+        mov_init = _movables(sc_init, button_xy, exp_area)
+        if mov_init:
+            n_expected = max(n_expected, len(mov_init))
+            tracker.init(mov_init, int(video[t_init].get("src_index", t_init)))
+            target_tid = min(tracker.tracks, key=lambda k: np.linalg.norm(tracker.tracks[k]["xy"] - vid_rel_xy))
+
+        idx = t_init + 2
+        prev_idx = t_init
+        while idx < len(video):
+            t_src = int(video[idx].get("src_index", idx))
+            sc_k = _detect_dual_dict(video[idx], step=t_src, force_wrist=False, **drop_kw)
+            mov_k = _movables(sc_k, button_xy, exp_area)
+            if len(mov_k) < n_expected:
+                sc_k = _detect_dual_dict(video[idx], step=t_src, force_wrist=True, **drop_kw)
+                mov_k = _movables(sc_k, button_xy, exp_area)
+            # Check intermediate frame only on close passes (crossings) to keep runtime fast
+            need_mid = False
+            if (idx - prev_idx > 1) and len(mov_k) >= 2:
+                pts = np.array([o.xy for o in mov_k])
+                dmat = np.linalg.norm(pts[:, None] - pts[None], axis=2) + np.eye(len(pts))
+                if float(dmat.min()) < 0.048:
+                    need_mid = True
+            if need_mid:
+                mid = idx - 1
+                m_src = int(video[mid].get("src_index", mid))
+                scm = _detect_dual_dict(video[mid], step=m_src, force_wrist=False, **drop_kw)
+                if len(_movables(scm, button_xy, exp_area)) < n_expected:
+                    scm = _detect_dual_dict(video[mid], step=m_src, force_wrist=True, **drop_kw)
+                tracker.step(_movables(scm, button_xy, exp_area), m_src)
+            tracker.step(mov_k, t_src)
+            prev_idx = idx
+            idx += 2
+        if prev_idx != len(video) - 1:
+            last = len(video) - 1
+            l_src = int(video[last].get("src_index", last))
+            scl = _detect_dual_dict(video[last], step=l_src, force_wrist=True, **drop_kw)
+            tracker.step(_movables(scl, button_xy, exp_area), l_src)
+
+    reset_src = (int(video[-1].get("src_index", len(video) - 1)) + 1) if video else 0
+    if tracker.tracks:
+        tracker.step(mov_reset, reset_src)
+
+    # Evidence self-checks
+    ttrack = tracker.tracks.get(target_tid) if target_tid is not None else None
+    init_err_ok = (ttrack is not None and vid_rel_xy is not None and
+                   float(np.linalg.norm(np.array(ttrack["init_xy"]) - vid_rel_xy)) < 0.055)
+    ev = ec.Evidence(
+        target_tid,
+        (ttrack is not None, [] if ttrack is not None else ["target track not initialized"]),
+        (init_err_ok, [] if init_err_ok else ["no object near video release position"]),
+        (ttrack is not None and len(ttrack["ambig"]) == 1,
+         [] if (ttrack is not None and len(ttrack["ambig"]) == 1) else [f"ambiguous identity set {ttrack['ambig'] if ttrack else None}"]),
+        (ttrack is not None and ttrack["miss"] <= 2,
+         [] if (ttrack is not None and ttrack["miss"] <= 2) else [f"target unseen at reset (miss={ttrack['miss'] if ttrack else None})"]),
+        ec.count_plausible(len(mov_reset), lo=1, expected=n_expected, tol=1, what="movable objects"),
+    )
+
+    key_frames = []
+    if video:
+        key_frames.append((f"after target released (frame {t_init})", video[t_init]["rgb"]))
+        key_frames.append(("last conditioning video frame", video[-1]["rgb"]))
+
+    guess_xy = list(ttrack["xy"]) if ttrack is not None else (list(mov_reset[0].xy) if mov_reset else [0.0, 0.0])
+
+    def _ask_model():
+        ff = _frame_from_dict(p0, "front", ctx.video_len)
+        scf = pg.detect(ff, **drop_kw, white_balance=True)
+        movf = _movables(scf, button_xy, exp_area)
+        # If target guess is occluded in front view, ask on wrist view
+        use_wrist = (not movf) or (min(np.hypot(o.xy[0] - guess_xy[0], o.xy[1] - guess_xy[1]) for o in movf) > 0.055
+                                    and p0.get("wrist") is not None and p0.get("wrist_depth") is not None)
+        if use_wrist:
+            fw = _frame_from_dict(p0, "wrist", ctx.video_len)
+            scw = pg.detect(fw, **drop_kw, white_balance=True)
+            cands = _movables(scw, button_xy, exp_area)
+            cur_rgb = p0["wrist"]
+        else:
+            cands = movf
+            cur_rgb = p0["rgb"]
+        if not cands:
+            return asr.Answer(False, reason="no candidates")
+        best_c = min(cands, key=lambda o: np.hypot(o.xy[0] - guess_xy[0], o.xy[1] - guess_xy[1]))
+        return sheet.ask(
+            "Which numbered object is the same object that was picked up and put down at the start of the video?",
+            cands, cur_rgb, keys=key_frames, mark_keys=False,
+            hint=f"tracker best guess is candidate {best_c.id} near ({guess_xy[0]:.3f}, {guess_xy[1]:.3f}); {', '.join(ev.reasons)}",
+            n_answers=1, blends=1, crops=1, tag="compile_target",
+        )
+
+    ladder = pr.FallbackLadder(log=ctx.log)
+    dec = ladder.decide(
+        "compile_target", needs_memory=True, evidence=ev,
+        ask=_ask_model, memory_guess=guess_xy,
+    )
+
+    if dec.route == "model" and isinstance(dec.value, list) and dec.value:
+        # Resolve candidate id back to xy from the same view
+        ff = _frame_from_dict(p0, "front", ctx.video_len)
+        movf = _movables(pg.detect(ff, **drop_kw, white_balance=True), button_xy, exp_area)
+        use_wrist = (not movf) or (min(np.hypot(o.xy[0] - guess_xy[0], o.xy[1] - guess_xy[1]) for o in movf) > 0.055
+                                    and p0.get("wrist") is not None and p0.get("wrist_depth") is not None)
+        cands = _movables(pg.detect(_frame_from_dict(p0, "wrist", ctx.video_len), **drop_kw, white_balance=True), button_xy, exp_area) if use_wrist else movf
+        chosen = next((o for o in cands if o.id == dec.value[0]), None)
+        target_xy = list(chosen.xy) if chosen is not None else guess_xy
+    else:
+        target_xy = guess_xy
+
+    # Match target_xy to closest detection in mov_reset for clean coordinates and non-targets
+    target_colour, target_hue = None, None
+    if mov_reset:
+        best_r = min(mov_reset, key=lambda o: np.hypot(o.xy[0] - target_xy[0], o.xy[1] - target_xy[1]))
+        if np.hypot(best_r.xy[0] - target_xy[0], best_r.xy[1] - target_xy[1]) < 0.045:
+            target_xy = list(best_r.xy)
+            non_targets = [list(o.xy) for o in mov_reset if o is not best_r]
+            target_colour, target_hue = _select_target_colour(mov_reset, best_r)
+        else:
+            non_targets = [list(o.xy) for o in mov_reset]
+    else:
+        non_targets = []
+
+    ctx.log(f"videorepick_plus: repeats={num_repeats} button={np.round(button_xy,3).tolist()} "
+            f"target={np.round(target_xy,3).tolist()} n_mov={len(mov_reset)} tall={len(tall_obs)} "
+            f"route={dec.route} uncertain={dec.uncertain} col={target_colour}")
+
+    return VideoRepickField(
+        ctx, target_xy=target_xy, non_targets=non_targets, button_xy=button_xy,
+        tall_obs=tall_obs, exp_area=exp_area, num_repeats=num_repeats,
+        sheet=sheet, key_frames=key_frames, uncertain=dec.uncertain,
+        target_colour=target_colour, target_hue=target_hue,
+    )

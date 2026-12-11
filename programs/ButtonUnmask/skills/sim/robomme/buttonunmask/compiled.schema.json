@@ -1,5 +1,22 @@
-{"type": "object", "additionalProperties": false,
- "required": ["button", "targets", "non_target_cubes", "notes"],
- "properties": {"button": {"type": "integer"},
-  "targets": {"type": "array", "items": {"type": "integer"}},
-  "non_target_cubes": {"type": "array", "items": {"type": "integer"}}, "notes": {"type": "string"}}}
+{
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["requests", "confident", "notes"],
+  "properties": {
+    "requests": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["color", "mode", "count"],
+        "properties": {
+          "color": {"type": "string"},
+          "mode": {"type": "string", "enum": ["one", "all", "count"]},
+          "count": {"type": "integer"}
+        }
+      }
+    },
+    "confident": {"type": "boolean"},
+    "notes": {"type": "string"}
+  }
+}

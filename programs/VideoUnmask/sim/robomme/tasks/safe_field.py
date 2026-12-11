@@ -5,7 +5,7 @@ forced_plan, before_query, gripper, on_decision, ledger). The first exception in
 episode continues with the policy alone: the stage becomes `policy_stage` (the task instruction as the prompt and a
 workspace that contains every chunk, so nothing is rejected), there are no field primitives and the gripper command
 is the policy's. `SafeField(None, instruction, log, why=...)` is that policy fallback from the first step (the
-runner uses it when no field could be built); `PolicyOnly(instruction, reason)` is the same (VideoUnmask Plus runner).
+runner uses it when no field could be built).
 """
 from __future__ import annotations
 
@@ -120,8 +120,3 @@ class SafeField:
         led["policy_fallback"] = self.failed
         led["field_errors"] = self.errors
         return led
-
-
-def PolicyOnly(instruction: str, reason: str = "", log=None) -> SafeField:
-    """The degenerate field from the first step: the policy with the task prompt for the whole episode."""
-    return SafeField(None, instruction, log, why=reason or "policy only")

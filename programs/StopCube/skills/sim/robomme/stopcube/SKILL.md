@@ -1,107 +1,48 @@
----
-name: stop-cube
-description: Compile a timed press field for RoboMME StopCube (press the button just as the sliding cube reaches the target for the k-th time) and run it on the frozen pi0.5 policy with a fixed, an adaptive or an empty press-stage workspace.
----
+# StopCube fine skill (Compass2)
 
-# StopCube
+## Entry Point & Registration
+- Runner: `plus_run.py --task StopCube` (same interface as every Compass2 task)
+- Registry: `sim/robomme/tasks/registry.py` (`_REGISTERED = ["tasks.stopcube_plus"]`)
+- Spec: `sim/robomme/tasks/stopcube_plus.py:SPEC` (`TaskSpec(name="StopCube", build_plus="tasks.stopcube_plus:build_plus", skill="stopcube", injector="tools.sc.inject:make", opts={"max_model_calls": 4, "reserve_steps": 60})`)
 
-**Capability focus:** Timing an event that appears only during the episode: the field counts the cube's visits
-to the target and reads the cube's move interval from the camera, so that the press lands at the k-th crossing.
-**Task module:** `sim/robomme/tasks/stopcube.py` (`StopCubeField`)  ·  **Benchmark source:** `robomme_env/StopCube.py`
+## Task Goal & Observed Plus Patterns
+- **Official task goal**: Press the button to stop the moving cube just as it reaches the flat circular target on the requested visit/pass number `N` (e.g., "fifth time", "ninth time"). There is no conditioning video.
+- **Plus patterns observed in demos (expressed as general patterns, not demo constants)**:
+  1. **2D curved trajectories with near-misses**: Ellipses with near-miss passes on the far side (must not be counted as visits or trigger false presses), fast circular orbits (passing the target while the robot is still approaching the button), and figure-8 (lemniscate) crossings with variable speed along the curve.
+  2. **Higher visit counts**: Counts beyond original RoboMME's 2..5 (seen up to 9th in demos; parser supports arbitrary ordinals/cardinals 1..50 with VLM fallback).
+  3. **Target appearance & size variation**: Ring colours and target footprint radius vary (e.g., smaller blue-white bullseye target under `ring_colors` perceptual variation).
+  4. **Wider button placement & oblique perspective bias**: Buttons appear further across the workspace; top-face depth slicing (`h >= top - 4mm`) plus overhead wrist-camera refinement during hover eliminates oblique front-camera offset.
+  5. **Depth component merging near the target**: Standard `plus_geo` (`h_min = 6mm`) can merge the cube with the target disc on near-misses/crossings or at `t=0`, or merge a nearby button with the target disc. Separate height slices (`h > target_top + 5mm` for the cube; `5..20.5mm` excluding the button base and dilated tall pixels for the target) prevent merging with zero colour dependence.
 
-## Task Contract
-- Instruction: "press the button to stop the cube just as it reaches the target for the <k-th> time", k = 2-5.
-- Scene: one 4 cm cube (any colour), a flat purple-and-white target disk, a grey button near (-0.2, 0).
-- Motion: the cube slides back and forth on a 0.6 m line through the target centre, starting 0.30 m from it,
-  one pass per move interval mi steps with smoothstep easing; it crosses the target at clock mi*(j + 1/2).
-  mi is one of 60, 80, 120 and is not in the instruction. A press freezes the cube.
-- Success: the gripper reaches the button (within 0.03 m in xy, below z 0.20), then the button is pressed
-  (joint depth > 5 mm) while the cube is within 0.06 m (xy) of the target centre, at a clock in [mi*(k-1), mi*k].
-- Failure: a press while the cube is more than 0.06 m from the target; clock beyond mi*k without a press.
-- Known at reset: k and the layout. Appears only during the episode: the move interval and the crossing times.
-- Look-alikes: the cube and the button are both cube-sized raised regions in the reset frame.
+## Architecture: Stages, Premises, Evidence & Model Calls
+### Stages (channel-potential stages on `field.py`, empty policy workspace, gripper closed `-1.0`)
+1. `approach_above`: Moves to `(btn_x, btn_y, max(0.125, btn_top + 0.095))` at `0.022 m/step` with a fresh non-target `Bump` over the target zone when separated (`> 0.14 m`). Refines `(btn_x, btn_y, btn_top)` from overhead wrist depth on arrival.
+2. `approach_ready`: Descends straight down to `(btn_x, btn_y, btn_top + 0.028)` (`z_ready`, ~2 cm cleanly above button cap). Already armed to trigger press if visit `N` is imminent.
+3. `hover_wait`: 1-step channel-potential hold at `z_ready` so `update(o)` evaluates tracking and arrival prediction at every 20 Hz control tick without chunk lag.
+4. `press`: Channel-potential descent to `(btn_x, btn_y, max(0.010, btn_top - 0.015))` (`forced_plan` named `"channel-potential button press contact"`). Calibrated lead time `press_lead = 3.2` steps (`+ 0.30` trigger window) lands button depression (`o.p[2] <= btn_top - 0.002`) dead-centre on visit `N`.
+5. `retreat`: Lifts straight up to `z_above + 0.02` after full press depression.
 
-## Where Field Guidance Happens (Stage-by-Stage Control Map)
-T_k is the planned press step (Runtime Perception); n is the number of 1.2 cm steps a push needs from the
-current height down to z 0.024. The gripper term keeps the gripper closed in every stage.
+### High-Slice Tracker & Curved-Trajectory Arrival Predictor
+- `StopCubeTracker` runs every step (~3.5 ms/frame) on world height strictly above the target (`h > target_top + 5mm`) with robot capsule masking and automatic median-filter denoising under noisy depth.
+- Multi-track association isolates the moving cube automatically in the presence of static distractors, preserves visit counts across post-occlusion track re-acquisition, and guards against teleport/re-acquisition chords (`jump <= 0.10 m`).
+- Visit counter uses continuous segment-to-target distance with hysteresis (`enter_r = clamp(0.88 * target_r, 0.022, 0.032)`, `exit_r = max(enter_r + 0.018, 0.048)`), counting from `t=0` even during approach.
+- `predict_arrival` combines a weighted quadratic fit (with sharp V-corner reversal detection and 1.65x physical speed sanity bound), an algebraic circular-arc fit (for tight fast circles), and close-range linear tangent estimation; triggers only when strictly approaching with `d_miss <= min(0.020, max(0.015, 0.65 * target_r))`.
 
-| Stage | Field Active & Terms in $V_z$ | Policy Workspace $W_k$ | Stage Prompt $\ell_k$ | Transition Predicate $E_k$ & Ledger Update |
-| --- | --- | --- | --- | --- |
-| `wait` | **ON**: target 5 cm above the cap; non-target bump "button gate" on the button (half 5 x 5 x 4.5 cm); guard 0.5 rejects chunks that reach it | 6 cm cylinder around the target, z <= 0.30 m | instruction | schedule fitted (ledger: mi, T_k) and step >= T_k - 26 -> `arm`; empty $W_k$ setting: step >= T_k - 30 -> `push` |
-| `arm` | **ON**: target the pre-contact pose 0.050 m over the cap; no bumps | 6 cm cylinder around the pre-contact pose, z <= 0.30 m: the policy makes the press | press-first prompt (`press_prompt`) | press detected -> `done` (ledger: pressed by policy); step >= T_k - 3 -> `press`; adaptive $W_k$: step >= T_k + 1 - n while the policy is not descending -> `push` |
-| `press` | **ON**: as `arm` | as `arm` | as `arm` | press detected -> `done`; adaptive $W_k$: step >= T_k + 1 - n -> `push` |
-| `push` (adaptive $W_k$) | **ON**: recovery stage; the target term pushes the cap at 1.2 cm per step to z 0.024 and holds 6 steps | policy not queried during the push | - | press detected -> `done` (ledger: pressed by field); push ended -> `done` |
-| `push` (empty $W_k$) | **ON**: target the pre-contact pose; the field moves there at 1.2 cm per step, holds, and pushes 3 points to z 0.024 starting at T_k - 3 | **empty** (radius 0): the field's target and gripper terms complete the press | - | press detected -> `done` (ledger: pressed by field) |
-| `done` | **ON**: lift to at least 5 cm above the cap and hold | - | - | episode ends |
+### Premises (`tasks/premises.py`, `quiet=3, quiet_max=6, max_rebuilds=2`)
+- `CubeTrackedPremise`: Checks `unseen_steps <= 8` and no unresolved multi-live-moving-cube ambiguity. Resolves single-object re-acquisition from geometry; escalates to `AnswerSheet` (`mark_keys=False`) if ambiguous.
+- `TargetPresentPremise`: Periodically verifies target disc position when cube is `> 8.5 cm` away. Resolves unambiguous shifts from geometry (0 model calls); escalates to `AnswerSheet` if ambiguous.
+- `ButtonPresentPremise`: Verifies button cap position in front view (approach) or wrist view (hover). Resolves single-button shifts from geometry; escalates to `AnswerSheet` if ambiguous.
 
-Ledger $m$: visit k, fitted schedule (mi, fit residual), planned press step T_k, detected press step and
-height, who pressed, field actions, and the compile cross-check differences (`checks`).
+### Evidence Self-Checks, Model-Call Triggers & Fallbacks
+- `evidence_check` verifies parsed `N`, button count (`expected=1`), target count (`expected=1`), and any colour qualifiers in the instruction.
+- Model calls (`AnswerSheet`, `max_calls=4`, `timeout=100s`, `retries=0`) fire ONLY on uncertainty:
+  1. `unparsed_target_n` (`ctx.compile`)
+  2. `uncertain_button` (e.g. merged cube+target at `t=0` resembling a second large high object)
+  3. `flat_target_depth_miss` / `uncertain_target` (flat target invisible to depth, or multiple candidate targets)
+  4. `multi_cube_with_colour` / `premise_rebuild` (multiple live moving cubes or unresolved premise break)
+- Normal unambiguous episodes make **0 model calls**. `FallbackLadder` degrades `evidence -> model -> heuristic` (never raising out of an episode; `SafeField` wraps the whole field).
 
-The three COMPASS settings differ only in the press stage:
-- **COMPASS (fixed $W_k$)** (arm `strict`): `wait` -> `arm` -> `press` -> `done`; every press is the policy's.
-- **COMPASS (adaptive $W_k$)** (arm `contact`): as fixed, plus the `push` recovery stage when the policy has
-  not pressed by step T_k + 1 - n.
-- **COMPASS (empty $W_k$ for press)** (`empty_press` true): `wait` -> `push` with an empty $W_k$ -> `done`; the field's
-  target and gripper terms time and complete the press at T_k.
-
-## Compilation Pipeline (Once per Layout, Before Control)
-1. **Layout dump:** `prepare.sh` writes `front.png`, `overlay.png` (regions boxed and numbered), `regions.txt`
-   / `regions.json` (id, colour, 3D centre, extent, pixel centre) and `meta.json` (instruction) to
-   `$O/resets/StopCube/ep<i>/`. The task has no demonstration and needs no evidence tool.
-2. **Model decision** (`compile_prompt.md`, schema `compiled.schema.json`) -> `compiled.json`:
-   `button`, `cube`, `target` (region ids), `visit` (k, from the instruction's ordinal word), `notes` (merged or
-   missing regions). The line of motion follows from the cube and target: cube start -> target centre.
-3. **Cross-check** (`crosscheck.py`): the ordinal word of the instruction and a geometric binding (target = the
-   low wide region with the most pixels; cube = the cube-sized raised region closest to 0.30 m from it; button =
-   the remaining cube-sized region nearest (-0.2, 0)). A difference is written to `disagreement.txt` and shown
-   to the model in one second call, whose answer is used.
-4. **Layout verification at run time:** the runner re-detects the regions at reset and refuses the episode if
-   any centre moved by more than 5 mm; the field refuses an episode without a model decision and records any
-   difference from the geometric binding in the ledger `checks`.
-
-## Runtime Perception (No Model Calls)
-- **Cube tracker** (front RGB-D frame, every step): pixels with world z in 0.020-0.045 m within 3.5 cm of the
-  line of motion and more than 5 cm from the button; their median position along the line, relative to the first
-  measurement.
-- **Schedule fit:** after 10 measurements, least squares of the measured positions against the motion law for
-  mi = 60, 80, 120 with episode clock = control step + 1. The fit is used once the cube has moved more than 5 cm,
-  the residual is below 2 cm and the next interval's residual is more than twice as large; then
-  T_k = mi*(k - 1) + mi/2 - 1 (the control step at which the clock reaches the k-th crossing).
-- **Press detection** (proprioception): TCP within 0.035 m (xy) of the button and below z 0.036.
-
-## Deliverable Format
-Files: `skills/sim/robomme/stopcube/`: `compile_prompt.md`, `compiled.schema.json`, `compile.json` (no extra
-inputs), `opts.json`, `opts_empty.json` (empty $W_k$ for press); `sim/robomme/tools/stopcube/`: `crosscheck.py`,
-`press_summary.py` (press timing per episode from run records).
-```
-cd sim/robomme
-source paths.sh                                       # $O runs root, $PY interpreter
-bash prepare.sh StopCube 0-49                         # layout dumps into $O/resets/StopCube/ep<i>/
-bash compile_task.sh StopCube 0-49                    # one model decision per layout, cross-check, second call on a dispute
-bash arm.sh StopCube 0-49 policy   <out>              # frozen policy alone
-bash arm.sh StopCube 0-49 language <out>              # stage prompts only
-bash arm.sh StopCube 0-49 waypoint <out>              # stage goal as a waypoint, then the policy
-bash arm.sh StopCube 0-49 strict   <out>              # COMPASS (fixed W_k)
-bash arm.sh StopCube 0-49 contact  <out>              # COMPASS (adaptive W_k)
-bash arm.sh StopCube 0-49 empty    <out>              # COMPASS (empty W_k for press): opts_empty.json
-python3 tools/stopcube/press_summary.py $O/<out>      # fitted interval, T_k, press step, who pressed
-```
-
-| Option | Delivered | Meaning |
-| --- | --- | --- |
-| `arm_lead` | 26 | steps before T_k at which `arm` starts and the press-first prompt is given |
-| `lead` | 3 | steps before T_k at which `press` starts |
-| `field_lead` | -1 | the adaptive push starts at T_k - field_lead - n |
-| `floor` | false | no floor bump on the cap in `arm` |
-| `press_prompt` | press-first instruction | stage prompt of `arm` and `press` |
-| `empty_press`, `empty_lead`, `empty_shift` | true, 30, 0 | empty $W_k$ for press: `push` from T_k - 30, the push itself from T_k - 3 + empty_shift |
-
-## Notes
-- The workspace setting follows the arm: the `push` recovery stage exists under `contact` and `empty` only.
-- `press_prompt` is a press-first instruction from the policy's training set ("first press the button, then pick
-  up all cubes that have been highlighteted with white areas on the table"); it is passed verbatim, spelling
-  included, exactly as it appears in the training instructions.
-- The cube tracker needs the front depth image and the camera extrinsic; StopCube renders no visual cue and none
-  is used.
-- The schedule fit assumes the benchmark's motion law (0.6 m line, start 0.30 m from the target, smoothstep,
-  mi in {60, 80, 120}).
+## Skill Files
+- `compile_prompt.md`, `compiled.schema.json`, `compile.json`: compile call schema/prompt.
+- `rebuild/compile_prompt.md`, `rebuild/compiled.schema.json`, `rebuild/compile.json`: premise rebuild prompt/schema.
+- `opts.json`: `{"max_model_calls": 4, "reserve_steps": 60}`.

@@ -1,0 +1,12 @@
+{
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["button_region", "target_region", "cube_region", "confident", "notes"],
+  "properties": {
+    "button_region": {"type": "integer", "description": "Updated region id of the button (0 if unchanged/unknown)"},
+    "target_region": {"type": "integer", "description": "Updated region id of the flat target (0 if unchanged/unknown)"},
+    "cube_region": {"type": "integer", "description": "Updated region id of the moving cube to stop (0 if unchanged/unknown)"},
+    "confident": {"type": "boolean"},
+    "notes": {"type": "string", "description": "One short sentence explaining the updated identification"}
+  }
+}

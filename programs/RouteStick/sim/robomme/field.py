@@ -93,10 +93,18 @@ class Stage:
     gripper: float = 1.0             # gripper command used by field corrections (+1 open, -1 closed)
     transit_z: float = 0.20          # height of the detour over blocking bumps
     floor_z: float = 0.012           # table clearance for corrections
+    quat: np.ndarray | None = None   # optional target orientation (w, x, y, z) in robot base frame
+    quat_tol: float = 0.0            # if > 0 with quat set, reject chunks ending further than quat_tol (rad)
+    rot_step: float | None = None    # optional orientation slew limit per step (rad); None -> runtime default
+    max_step: float | None = None    # optional Cartesian step cap for corrections (m); None -> 0.012
+    min_drop_frac: float = 0.0       # if > 0, require V_end <= (1 - min_drop_frac) * V_start when V_start > 0.2
 
     def __post_init__(self):
         self.goal = np.asarray(self.goal, dtype=float)
         self.sigma = np.asarray(self.sigma, dtype=float)
+        if self.quat is not None:
+            q = np.asarray(self.quat, dtype=float)
+            self.quat = q / (np.linalg.norm(q) + 1e-12)
         for b in self.bumps:
             b.fit(self.goal)
 
@@ -163,7 +171,8 @@ def chunk_decision(stage: Stage, start: np.ndarray, chunk_pos: np.ndarray, tau: 
     phi_path = float(np.max(stage.phi(path)))
     phi_end = float(stage.phi(end))
     info.update(phi_path_max=phi_path, phi_end=phi_end)
-    if info["V_end"] - info["V_start"] > tau:
+    req_drop = stage.min_drop_frac * info["V_start"] if (stage.min_drop_frac > 0 and info["V_start"] > 0.2) else -tau
+    if info["V_end"] > info["V_start"] - req_drop:
         info.update(accept=False, reason="potential increases")
     elif phi_path > max(EPS_BUMP, info["phi_start"]) + 1e-3:
         info.update(accept=False, reason="enters non-target region")

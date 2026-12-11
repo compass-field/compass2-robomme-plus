@@ -1,412 +1,153 @@
 {
- "description": "Frozen COMPASS2 task programs; tree = git tree id of the tag = tree id of programs/<Task>",
+ "description": "Frozen COMPASS2 clean-r10 (dev3) task programs; tree = post-redaction git tree id of programs/<Task>, pre_redaction_tree = exact git tree id of the frozen development tag (all evaluated runtime Python files are byte-identical).",
  "tasks": {
   "BinFill": {
    "abbr": "bf",
-   "tag": "bf-plus-v2",
-   "commit": "2b712e27d7092c7c3bcbcf0e02dcfa289e8ba8aa",
-   "tree": "0981c0edb9d5e5a51e3917069664aa88bfd7d435",
-   "runner": "plus_run_bf.py",
-   "files": 316,
-   "pre_redaction_tree": "7c450c8093f0f22c241bc373081d9b0c19569a2a"
+   "tag": "bf-c3-final",
+   "commit": "3a1762db739df04b9b60d3b1bbdbf1dcf1e331d6",
+   "tree": "4276130c9935079154cfb4d3c17be45d90c9e44a",
+   "runner": "plus_run.py",
+   "files": 66,
+   "pre_redaction_tree": "6f6345323e81b0ef6928946c5af05abb79081cee"
   },
   "ButtonUnmask": {
    "abbr": "bu",
-   "tag": "bu-plus-final",
-   "commit": "9c1f334c096932f4bd9c0df059329141551540c0",
-   "tree": "d67c9c6ce14072a8edb43b6d1bffa4e9a00c4965",
-   "runner": "plus_run_bu.py",
-   "files": 235,
-   "pre_redaction_tree": "a239ba2cea4c1a3c82ef0fdcd09f8f7601519770"
+   "tag": "bu-c3-final",
+   "commit": "58071ccb680eca2a53e868216e5bf4049c355e8c",
+   "tree": "6d21ee83b6b5b4efe66efaac2c802ef548b4d392",
+   "runner": "plus_run.py",
+   "files": 64,
+   "pre_redaction_tree": "6dd5e49b3ea6a35da0cfbe3232add36290faba71"
   },
   "ButtonUnmaskSwap": {
    "abbr": "bus",
-   "tag": "bus-plus-final",
-   "commit": "79e38d110996fb41c30289d8d9420e8943592ed4",
-   "tree": "132c3ada06f5d5bb5fc790a798f6dc7d13b374aa",
-   "runner": "plus_run_bus.py",
-   "files": 224,
-   "pre_redaction_tree": "965272776dd1b4f4bbfb2fc2fa99f3e8d7e05e4a"
+   "tag": "bus-c3-final",
+   "commit": "26de55f8f488627a73ce5867d6f1d2ad03759fef",
+   "tree": "c424be06f0563e2e28c635e6a5f75839a0dba47d",
+   "runner": "plus_run.py",
+   "files": 66,
+   "pre_redaction_tree": "56724c33712f87605a85d6ce943e2b928f637b53"
   },
   "InsertPeg": {
    "abbr": "ip",
-   "tag": "ip-plus-v2",
-   "commit": "bcc0e1d2920dc90965419c4a4f4ca8412be97f2e",
-   "tree": "925f8a6e8babc5b5a70a6b2f1cc7906c6f15d591",
-   "runner": "plus_run_ip.py",
-   "files": 317,
-   "pre_redaction_tree": "4c4a1c043d4db39331a60f6e346408d722b4f142"
+   "tag": "ip-c3-final",
+   "commit": "5add3d9060b6ab8f9a83095a7f8eee4e04abe593",
+   "tree": "027415e49011ef5971e8a76b502e795f7bea9569",
+   "runner": "plus_run.py",
+   "files": 64,
+   "pre_redaction_tree": "b57d9a74fb1c1cb26505ea0b7ce366bb621657be"
   },
   "MoveCube": {
    "abbr": "mc",
-   "tag": "mc-plus-final",
-   "commit": "c8756cc68f53f3664a16037a7f6ea920a23b47ea",
-   "tree": "18df4ad24baa46570416bb7c8e759843fbd2d2ed",
-   "runner": "plus_run_mc.py",
-   "files": 226,
-   "pre_redaction_tree": "77d28ef205bc2c294b498b17ea71833996ffd9df"
+   "tag": "mc-c3-final",
+   "commit": "513a6874679da049ece24f2a29fd1b1dee2c620b",
+   "tree": "ebfaed56a7b4b8e0832db6ac626700866f36631c",
+   "runner": "plus_run.py",
+   "files": 68,
+   "pre_redaction_tree": "179dd095ef28141809aaca5894577d4a624a83fd"
   },
   "PatternLock": {
    "abbr": "pl",
-   "tag": "pl-plus-final",
-   "commit": "4fe832d7c6ee538439cf9b094338ad8ce214197e",
-   "tree": "9acba7c136fe0245f2695db98f8a7898f7fbb643",
-   "runner": "plus_run_pl.py",
-   "files": 309,
-   "pre_redaction_tree": "fd6c5157af51a50804750dec22c8a79e8aed8785"
+   "tag": "pl-c3-final",
+   "commit": "d31b2a0e1488d274a079986586681db966d309f7",
+   "tree": "98badeadd3b746b3ff287ef508c1c348f378cf62",
+   "runner": "plus_run.py",
+   "files": 63,
+   "pre_redaction_tree": "440e3e21eb1af7a2cb909ad729de529a02e6a1ad"
   },
   "PickHighlight": {
    "abbr": "ph",
-   "tag": "ph-plus-final",
-   "commit": "3350b5464d5444ebc6a45beff5fab2636c669c35",
-   "tree": "38e3fb64a02b1bbabb48fb097202612274661cf7",
-   "runner": "plus_run_ph.py",
-   "files": 247,
-   "pre_redaction_tree": "be01a2b12de8ea835895233eca3af4521d03afa2"
+   "tag": "ph-c3-final",
+   "commit": "0b8e32b988e8cd98989c6886dd296e44709aea1f",
+   "tree": "e57fcf014aaf455b76c19d711d8fce3e468c9a96",
+   "runner": "plus_run.py",
+   "files": 68,
+   "pre_redaction_tree": "4e41565c2d8b0d2fa0fc06cb4b1fb2fb613d13d7"
   },
   "PickXtimes": {
    "abbr": "px",
-   "tag": "px-plus-final",
-   "commit": "08e17c844161b2fb037a085f41a4c2ee61ab26f4",
-   "tree": "970ead9977be60191cb68a1acf974f1f2d6677d2",
-   "runner": "plus_run_px.py",
-   "files": 282,
-   "pre_redaction_tree": "431e9c2285b960e3e1c39646d1e5e7b34541b4fa"
+   "tag": "px-c3-final",
+   "commit": "545c789237fa73aec99b018360e0137bfa263c72",
+   "tree": "57dc07b5c613c7f1051c1b2354be47331b49bee3",
+   "runner": "plus_run.py",
+   "files": 63,
+   "pre_redaction_tree": "e10204585740b5fe0628611a603bbf87c669b2eb"
   },
   "RouteStick": {
    "abbr": "rs",
-   "tag": "rs-plus-final",
-   "commit": "7a6fd582b308ddc52d6d8db3f60ca5d1146a75e4",
-   "tree": "142c7eccdd0a8323d1a391239f4ba53fafd8a749",
-   "runner": "plus_run_rs.py",
-   "files": 314,
-   "pre_redaction_tree": "3dcee7cb8daa2262debbf622537d55c19133fda0"
+   "tag": "rs-c3-final",
+   "commit": "4fa00a5d59a343876b85a729f21de5b312adbe5a",
+   "tree": "ef9668240d589dae9e3152131f8f562c4f8add43",
+   "runner": "plus_run.py",
+   "files": 69,
+   "pre_redaction_tree": "02e604991531f6ae3a15b06e46144104ab4430f4"
   },
   "StopCube": {
    "abbr": "sc",
-   "tag": "sc-plus-final",
-   "commit": "921b36a8c61f54a6222dbd79524aa0caab46e2b3",
-   "tree": "55c7e38c92606558d2d8f5edda625d32fd99d710",
-   "runner": "plus_run_sc.py",
-   "files": 301,
-   "pre_redaction_tree": "758996778ec9144b568e1060ab1b783fd4687036"
+   "tag": "sc-c3-final",
+   "commit": "1e60a4ce1c05691b4d4d2cb460056d610a08a0a0",
+   "tree": "b33f015f51d4adff331bcdbc346135501b370686",
+   "runner": "plus_run.py",
+   "files": 66,
+   "pre_redaction_tree": "e7d6b5dc9aa6c538ad791bd62b7fa236a690cfa7"
   },
   "SwingXtimes": {
    "abbr": "sx",
-   "tag": "sx-plus-final",
-   "commit": "d1b12c88558fbbb256b88b113b0e01f83591407e",
-   "tree": "0ae93e82023b4e34887a7217e93754ff720618f8",
-   "runner": "plus_run_sx.py",
-   "files": 295,
-   "pre_redaction_tree": "496488cca86dacca9334455beeaf690cad624771"
+   "tag": "sx-c3-final",
+   "commit": "1f76bb0ae4983498ac8597ab3b6767039500f8df",
+   "tree": "a580c6aba198837d3e6d80323d9f35f7fe654b3e",
+   "runner": "plus_run.py",
+   "files": 62,
+   "pre_redaction_tree": "a3f9fd181a90ab7c7bfc7fa6604a07775b00c366"
   },
   "VideoPlaceButton": {
    "abbr": "vpb",
-   "tag": "vpb-plus-v3",
-   "commit": "e736e8bd23de3c174640868462a1ba12021aee09",
-   "tree": "f210659b101c8a8a84e8c2fb782ccee892310d61",
+   "tag": "vpb-c3-final",
+   "commit": "e10fd66982731c3dbaa4fcf1ce314c6311139726",
+   "tree": "08f2697db21ef1c52a96a37d3b9af086f0f1ce82",
    "runner": "plus_run.py",
-   "files": 203,
-   "pre_redaction_tree": "2cfabf1eb82c27801b6d777fc4f62cfd218e9bc1"
+   "files": 65,
+   "pre_redaction_tree": "09ca076275250a8b6516166706a3afb13c39712f"
   },
   "VideoPlaceOrder": {
    "abbr": "vpo",
-   "tag": "vpo-plus-final",
-   "commit": "428ef6acede911af7c6fde01162a6843da380a3c",
-   "tree": "ae827a33b2be64670690ef061dcfc5b29eae5228",
-   "runner": "plus_run_vpo.py",
-   "files": 215,
-   "pre_redaction_tree": "288d30402d94dcbe70a89c584be2a57ce9034ca6"
+   "tag": "vpo-c3-final",
+   "commit": "14d10e893f89ca5f93dc466bb7d268833e6eee67",
+   "tree": "c367244b164de609d66888b1ffc9d9fa3bbed9f5",
+   "runner": "plus_run.py",
+   "files": 64,
+   "pre_redaction_tree": "4517a70fb415168dd232a5b50b5f7ef5102e6384"
   },
   "VideoRepick": {
    "abbr": "vr",
-   "tag": "vr-plus-v3",
-   "commit": "9d5fe0050406f62bddd8a3df4ebe860423a69eb8",
-   "tree": "d3a8ee2ae316a732d29f1cd35fc345a0b5918994",
-   "runner": "plus_run_vr.py",
-   "files": 317,
-   "pre_redaction_tree": "b20b75b0aa4806b84398b322d9cc5e11b2ac770b"
+   "tag": "vr-c3-final",
+   "commit": "39947d1b0b68664d46ceab815280d1cb4f317af9",
+   "tree": "6f72f5a0c4cce529eed3e4211d11366e2f28d352",
+   "runner": "plus_run.py",
+   "files": 68,
+   "pre_redaction_tree": "b11a42f4e21254c013193768bfce3dace64faa48"
   },
   "VideoUnmask": {
    "abbr": "vu",
-   "tag": "vu-plus-v3",
-   "commit": "6179d030de99664c023fb2e0cd78b17eff89dc7e",
-   "tree": "301c58ea45cb8cade712b87aef76cd87a6d05258",
-   "runner": "plus_run_vu.py",
-   "files": 317,
-   "pre_redaction_tree": "a891bc65b4be2adec81473b499bd01941733c2e1"
+   "tag": "vu-c3-final",
+   "commit": "aa64a90fbe1586d6e26c8ae43d792606b41dcfad",
+   "tree": "d8d2cbfd47f42ce379280a96aa9928cc9c6f806e",
+   "runner": "plus_run.py",
+   "files": 66,
+   "pre_redaction_tree": "2caa2589598a2414c4ce646b9c7ff1b61a060bc2"
   },
   "VideoUnmaskSwap": {
    "abbr": "vus",
-   "tag": "vus-plus-v3",
-   "commit": "9ff9cba3759b50713f6bc2cdbc26789279e7308e",
-   "tree": "dc799304c3c45a069a2d0421a283f70bbfd56326",
-   "runner": "plus_run_vus.py",
-   "files": 316,
-   "pre_redaction_tree": "d9f74b967ae86882784968edfa35b840fbdca073"
+   "tag": "vus-c3-final",
+   "commit": "07455d1590b5366435375968829113ebe035834b",
+   "tree": "930cac2e46b5dc97f86525e5338f9aec0ee6b57f",
+   "runner": "plus_run.py",
+   "files": 67,
+   "pre_redaction_tree": "56b78fa942fadc2ae3309be26fe6f3c8fef13a66"
   }
  },
  "sim_client": {
   "plus_sim.py": "c742280e84a4eb515ec3989f00c713d2e0241c13",
   "wire.py": "c519d86ea9608d84a9e34701cc481e72a57084d0"
- },
- "core_variants": {
-  "sim/robomme/compile_codex.py": {
-   "8572d55cc4": [
-    "BinFill",
-    "ButtonUnmask",
-    "ButtonUnmaskSwap",
-    "InsertPeg",
-    "MoveCube",
-    "PatternLock",
-    "PickHighlight",
-    "PickXtimes",
-    "RouteStick",
-    "StopCube",
-    "SwingXtimes",
-    "VideoPlaceButton",
-    "VideoPlaceOrder",
-    "VideoRepick",
-    "VideoUnmask",
-    "VideoUnmaskSwap"
-   ]
-  },
-  "sim/robomme/dump_reset.py": {
-   "f2d0aad8a8": [
-    "BinFill",
-    "ButtonUnmask",
-    "ButtonUnmaskSwap",
-    "InsertPeg",
-    "MoveCube",
-    "PatternLock",
-    "PickHighlight",
-    "PickXtimes",
-    "RouteStick",
-    "StopCube",
-    "SwingXtimes",
-    "VideoPlaceButton",
-    "VideoPlaceOrder",
-    "VideoRepick",
-    "VideoUnmask",
-    "VideoUnmaskSwap"
-   ]
-  },
-  "sim/robomme/field.py": {
-   "c9d5fd30b2": [
-    "BinFill",
-    "ButtonUnmask",
-    "ButtonUnmaskSwap",
-    "InsertPeg",
-    "PatternLock",
-    "PickHighlight",
-    "PickXtimes",
-    "RouteStick",
-    "StopCube",
-    "SwingXtimes",
-    "VideoPlaceButton",
-    "VideoPlaceOrder",
-    "VideoRepick",
-    "VideoUnmask",
-    "VideoUnmaskSwap"
-   ],
-   "e24a6d244b": [
-    "MoveCube"
-   ]
-  },
-  "sim/robomme/frames.py": {
-   "6e80578d02": [
-    "BinFill",
-    "ButtonUnmask",
-    "ButtonUnmaskSwap",
-    "InsertPeg",
-    "MoveCube",
-    "PatternLock",
-    "PickHighlight",
-    "PickXtimes",
-    "RouteStick",
-    "StopCube",
-    "SwingXtimes",
-    "VideoPlaceButton",
-    "VideoPlaceOrder",
-    "VideoRepick",
-    "VideoUnmask",
-    "VideoUnmaskSwap"
-   ]
-  },
-  "sim/robomme/perception.py": {
-   "b957d8b4af": [
-    "BinFill",
-    "ButtonUnmask",
-    "ButtonUnmaskSwap",
-    "InsertPeg",
-    "MoveCube",
-    "PatternLock",
-    "PickHighlight",
-    "PickXtimes",
-    "RouteStick",
-    "StopCube",
-    "SwingXtimes",
-    "VideoPlaceButton",
-    "VideoPlaceOrder",
-    "VideoRepick",
-    "VideoUnmask",
-    "VideoUnmaskSwap"
-   ]
-  },
-  "sim/robomme/plus_episode.py": {
-   "f8ba54911c": [
-    "BinFill",
-    "ButtonUnmask",
-    "ButtonUnmaskSwap",
-    "InsertPeg",
-    "PatternLock",
-    "PickHighlight",
-    "PickXtimes",
-    "RouteStick",
-    "StopCube",
-    "SwingXtimes",
-    "VideoRepick",
-    "VideoUnmask",
-    "VideoUnmaskSwap"
-   ],
-   "223b88c555": [
-    "MoveCube"
-   ],
-   "c3786b7629": [
-    "VideoPlaceButton"
-   ],
-   "aaa911ae01": [
-    "VideoPlaceOrder"
-   ]
-  },
-  "sim/robomme/record_still.py": {
-   "d6b718427b": [
-    "BinFill",
-    "ButtonUnmask",
-    "ButtonUnmaskSwap",
-    "InsertPeg",
-    "MoveCube",
-    "PatternLock",
-    "PickHighlight",
-    "PickXtimes",
-    "RouteStick",
-    "StopCube",
-    "SwingXtimes",
-    "VideoPlaceButton",
-    "VideoPlaceOrder",
-    "VideoRepick",
-    "VideoUnmask",
-    "VideoUnmaskSwap"
-   ]
-  },
-  "sim/robomme/run.py": {
-   "1113ca0b95": [
-    "BinFill",
-    "ButtonUnmask",
-    "ButtonUnmaskSwap",
-    "InsertPeg",
-    "MoveCube",
-    "PatternLock",
-    "PickHighlight",
-    "PickXtimes",
-    "RouteStick",
-    "StopCube",
-    "SwingXtimes",
-    "VideoPlaceButton",
-    "VideoPlaceOrder",
-    "VideoRepick",
-    "VideoUnmask",
-    "VideoUnmaskSwap"
-   ]
-  },
-  "sim/robomme/runtime.py": {
-   "edb79ddbb4": [
-    "BinFill",
-    "InsertPeg",
-    "PatternLock",
-    "PickXtimes",
-    "StopCube",
-    "SwingXtimes",
-    "VideoRepick",
-    "VideoUnmask",
-    "VideoUnmaskSwap"
-   ],
-   "b0e1e8f0a1": [
-    "ButtonUnmask",
-    "ButtonUnmaskSwap",
-    "PickHighlight"
-   ],
-   "eb19a487f3": [
-    "MoveCube"
-   ],
-   "93ed88e43d": [
-    "RouteStick"
-   ],
-   "21a52c2040": [
-    "VideoPlaceButton",
-    "VideoPlaceOrder"
-   ]
-  },
-  "sim/robomme/stick_runtime.py": {
-   "a60f4774fc": [
-    "BinFill",
-    "ButtonUnmask",
-    "ButtonUnmaskSwap",
-    "InsertPeg",
-    "MoveCube",
-    "PatternLock",
-    "PickHighlight",
-    "PickXtimes",
-    "RouteStick",
-    "StopCube",
-    "SwingXtimes",
-    "VideoPlaceButton",
-    "VideoPlaceOrder",
-    "VideoRepick",
-    "VideoUnmask",
-    "VideoUnmaskSwap"
-   ]
-  },
-  "sim/robomme/summary.py": {
-   "2db0ac23ca": [
-    "BinFill",
-    "ButtonUnmask",
-    "ButtonUnmaskSwap",
-    "InsertPeg",
-    "MoveCube",
-    "PatternLock",
-    "PickHighlight",
-    "PickXtimes",
-    "RouteStick",
-    "StopCube",
-    "SwingXtimes",
-    "VideoPlaceButton",
-    "VideoPlaceOrder",
-    "VideoRepick",
-    "VideoUnmask",
-    "VideoUnmaskSwap"
-   ]
-  },
-  "sim/robomme/video_tracks.py": {
-   "4214092b03": [
-    "BinFill",
-    "ButtonUnmask",
-    "ButtonUnmaskSwap",
-    "InsertPeg",
-    "MoveCube",
-    "PatternLock",
-    "PickHighlight",
-    "PickXtimes",
-    "RouteStick",
-    "StopCube",
-    "SwingXtimes",
-    "VideoPlaceButton",
-    "VideoPlaceOrder",
-    "VideoRepick",
-    "VideoUnmask",
-    "VideoUnmaskSwap"
-   ]
-  }
- },
- "redaction_note": "Public release copy scrubbed of local home/dev paths, host aliases, and non-runtime draft notes; all evaluated runtime Python code is AST-identical to the frozen development tags (pre_redaction_tree)."
+ }
 }

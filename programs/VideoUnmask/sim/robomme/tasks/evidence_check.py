@@ -4,9 +4,9 @@ Every check returns `(ok, reasons)`: `ok` is True when the evidence passes, `rea
 ok). Checks never raise; malformed input fails the check with a reason instead. Combine them with `all_ok(...)`:
 
     ok, why = all_ok(
-        count_plausible(len(cubes), lo=1, hi=n_containers, what="cubes"),
-        colours_found(cubes, needed=["red", "green"]),
-        sizes_consistent([c.area for c in cubes]),
+        count_plausible(len(objs), lo=1, hi=n_slots, what="objects"),
+        colours_found(objs, needed=attributes_named_in_instruction),
+        sizes_consistent([c.area for c in objs]),
         stable_counts(counts_last_10_frames),
         tracker_health(tracker.health()),
     )
@@ -57,8 +57,8 @@ def all_ok(*checks):
 
 
 def count_plausible(n, lo=None, hi=None, expected=None, tol=0, what="objects"):
-    """`n` within [lo, hi], and within `tol` of `expected` when given (e.g. cubes <= containers that can hide
-    them; containers == cubes at the drop)."""
+    """`n` within [lo, hi], and within `tol` of `expected` when given (e.g. no more hidden objects than
+    things that can hide them; as many items as the instruction implies)."""
     try:
         n = int(n)
     except Exception:          # noqa: BLE001
@@ -90,7 +90,7 @@ def colours_found(objs, needed, counts=None):
 
 def sizes_consistent(values, rel_tol=0.6, ref=None, what="object sizes"):
     """All values within `rel_tol` (relative) of `ref` (default: their median). For footprint areas of objects that
-    should be alike (cubes, containers); a merged or split detection stands out."""
+    should be alike (look-alike objects); a merged or split detection stands out."""
     try:
         v = np.asarray([float(x) for x in values or []])
         if len(v) == 0:
@@ -137,7 +137,7 @@ def stable_positions(tracks, max_jump=0.03, what="positions"):
 
 def tracker_health(h, max_merges=0, max_unseen=30, keys=None, need_started=True):
     """Tracker health from a health dict: started, identity merges, tracks unseen for long. Accepts
-    plus_geo.GeoTracker.health() and plus_containers.ContainerTracker.summary() (`n_merges`, tracks{miss}).
+    plus_geo.GeoTracker.health() or any tracker summary with the same keys (`n_merges`, tracks{miss}).
     `keys` limits the unseen check to the tracks that matter (the targets)."""
     try:
         h = h or {}

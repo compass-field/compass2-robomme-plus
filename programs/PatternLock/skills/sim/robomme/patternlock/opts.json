@@ -1,1 +1,9 @@
-{"highlight": true}
+{
+  "max_model_calls": 4,
+  "reserve_steps": 120,
+  "z_draw": 0.068,
+  "z_approach": 0.145,
+  "draw_step": 0.010,
+  "approach_step": 0.013,
+  "chunk_len": 6
+}

@@ -1,0 +1,28 @@
+start_home_ep0 0 plus {"start_home": true}
+start_home_ep2 2 plus {"start_home": true}
+start_home_ep3 3 plus {"start_home": true}
+steel_dn_ep1 1 plus {"appearance": "steel_noise", "depth_noise_mm": 3.0}
+steel_dn_ep2 2 plus {"appearance": "steel_noise", "depth_noise_mm": 3.0}
+steel_dn_ep3 3 plus {"appearance": "steel_noise", "depth_noise_mm": 3.5}
+dim_ep0 0 plus {"appearance": "dim"}
+bright_ep2 2 plus {"appearance": "bright"}
+tint_red_ep3 3 plus {"appearance": "tint_red"}
+occ_dist_ep2 2 plus {"occlude_dots": 2, "distractors": 4, "depth_noise_mm": 2.5}
+occ_dist_ep3 3 plus {"occlude_dots": 3, "distractors": 6, "depth_noise_mm": 2.5}
+occ_dist_ep6 6 plus {"occlude_dots": 2, "distractors": 5, "depth_noise_mm": 3.0}
+wrist_blind_ep0 0 plus {"wrist_blind": true}
+wrist_blind_ep1 1 plus {"wrist_blind": true}
+wrist_blind_ep3 3 plus {"wrist_blind": true}
+grid_shift_ep2 2 plus {"grid_shift_step": 4, "shift_xy": [-0.02, 0.025], "scale": 0.93, "rot_deg": -7.0}
+grid_shift_ep3 3 plus {"grid_shift_step": 4, "shift_xy": [0.025, -0.03], "scale": 0.92, "rot_deg": 8.0}
+grid_shift_ep7 7 plus {"grid_shift_step": 4, "shift_xy": [0.02, 0.02], "scale": 1.08, "rot_deg": -6.0}
+visdrop_m_ep0 0 plus {"video_vis_drop": true}
+visdrop_m_ep2 2 plus {"video_vis_drop": true}
+visdrop_m_ep3 3 plus {"video_vis_drop": true}
+visdrop_nm_ep0 0 nomodel {"video_vis_drop": true}
+visdrop_nm_ep2 2 nomodel {"video_vis_drop": true}
+visdrop_nm_ep3 3 nomodel {"video_vis_drop": true}
+grey_m_ep1 1 plus {"appearance": "greyscale"}
+grey_m_ep6 6 plus {"appearance": "greyscale"}
+grey_nm_ep1 1 nomodel {"appearance": "greyscale"}
+grey_nm_ep6 6 nomodel {"appearance": "greyscale"}

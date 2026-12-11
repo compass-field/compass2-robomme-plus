@@ -10,8 +10,8 @@ standard call shows the model:
 and the method's own derived answer only as a hint. The model answers JSON: candidate numbers, confidence, reason.
 
     sheet = AnswerSheet(max_calls=4, log=print)
-    ans = sheet.ask("Which numbered container hides the red cube?", candidates=scene.objects,
-                    current=o.rgb, keys=[("last frame before the cubes were covered", video[t_cover])],
+    ans = sheet.ask("Which numbered object is <the thing the instruction refers to>?", candidates=scene.objects,
+                    current=o.rgb, keys=[("last frame before the objects were hidden", video[t_hide])],
                     hint="tracker says 3", n_answers=1)
     if ans.ok: target = ans.ids[0]          # else: ans.reason says why (budget, timeout, invalid answer, ...)
 
@@ -90,7 +90,7 @@ def gripper_events(widths, closed=0.036, min_len=3):
 
 
 def last_before_drop(series, drop=1, hold=3):
-    """Frames t where the value (e.g. visible cube count) is at least `drop` higher than at every frame of the next
+    """Frames t where the value (e.g. visible object count) is at least `drop` higher than at every frame of the next
     `hold` frames: the last frame before something was covered or hidden."""
     try:
         s = np.asarray(series, dtype=float)
@@ -104,7 +104,7 @@ def last_before_drop(series, drop=1, hold=3):
 
 
 def crossings(tracks, dist=0.04, pad=0):
-    """Frames where two tracks come within `dist` of each other (swaps, crossings).
+    """Frames where two tracks come within `dist` of each other (exchanges, crossings).
     `tracks`: {key: [(t, (x, y)), ...]}. Returns [(t, key_a, key_b)] at the first frame of each close approach."""
     try:
         pos = {k: {int(t): np.asarray(xy, dtype=float) for t, xy in v} for k, v in (tracks or {}).items()}

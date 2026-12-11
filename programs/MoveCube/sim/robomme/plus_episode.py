@@ -108,8 +108,6 @@ def parse_packet(raw) -> dict:
     _, joints = _find(flat, ["joint"], ["state", "pos", "q"], ["action", "vel", "target"])
     _, eef = _find(flat, [], ["eef_state", "tcp", "eef_pose", "ee_pose"], ["action", "raw", "target"])
     _, grip = _find(flat, ["gripper"], ["state", "width", "position", "opening"], ["action", "close", "cmd"])
-    ph = [v for k, v in flat.items() if k.split("/")[-1] == "phase"]
-    out["phase"] = None if not ph else (ph[0] if isinstance(ph[0], (str, int, float)) else str(ph[0])[:60])
     out["rgb"] = None if rgb is None else np.ascontiguousarray(_last(rgb, 3)).astype(np.uint8)
     out["wrist"] = None if wrist is None else np.ascontiguousarray(_last(wrist, 3)).astype(np.uint8)
     if depth is not None:
@@ -133,6 +131,31 @@ def parse_packet(raw) -> dict:
     out["extrinsic"] = e
     _, K = _find(flat, ["front", "intrinsic"])
     out["intrinsics"] = None if K is None else np.asarray(_last(K, 2), dtype=float)
+    # Wrist RGB-D (for trackers that use the wrist camera; others ignore it). The camera-to-world pose
+    # is converted with the axis convention found for the front camera of the same packet.
+    _, wdep = _find(flat, ["wrist", "depth"])
+    out["wrist_depth"] = None
+    if wdep is not None:
+        wd = np.asarray(wdep, dtype=np.float64).squeeze()
+        if wd.ndim == 3:
+            wd = wd[-1]
+        out["wrist_depth"] = wd * 1000.0 if np.nanmax(wd) < 20.0 else wd
+    _, wext = _find(flat, ["wrist", "extrinsic"])
+    we = None if wext is None else np.asarray(_last(wext, 2), dtype=float)
+    if we is None or we.shape != (3, 4):
+        _, wc2w = _find(flat, ["wrist", "camera_to_world"])
+        _, fc2w = _find(flat, ["front", "camera_to_world"])
+        we = None
+        if wc2w is not None:
+            w2c = np.linalg.inv(np.asarray(_last(wc2w, 2), dtype=float).reshape(4, 4))[:3]
+            if fc2w is not None:
+                f2c = np.linalg.inv(np.asarray(_last(fc2w, 2), dtype=float).reshape(4, 4))[:3]
+                if (f2c[:, 3])[2] <= 0:          # the front pose is OpenGL: so is the wrist pose
+                    w2c = np.diag([1.0, -1.0, -1.0]) @ w2c
+            we = w2c
+    out["wrist_extrinsic"] = we
+    _, wK = _find(flat, ["wrist", "intrinsic"])
+    out["wrist_intrinsics"] = None if wK is None else np.asarray(_last(wK, 2), dtype=float)
     out["joints"] = None if joints is None else np.asarray(_last(joints, 1), dtype=float)[:7]
     out["eef"] = None if eef is None else np.asarray(_last(eef, 1), dtype=float)[:6]
     if grip is not None:
@@ -287,7 +310,7 @@ def _sheet(frames, idx, cols=6):
 
 
 def write_layout_dump(d: Path, video: list, reset: dict, goal: str, extra: dict | None = None, demo_frames: int = 24,
-                      task: str = "VideoPlaceButton"):
+                      task: str = "unknown"):
     """Write a layout dump (the files of dump_reset.py) from parsed video frames and the reset frame.
 
     Args:
@@ -380,7 +403,6 @@ class PlusEpisode:
         self.max_steps = max_steps
         self.terminal = False
         self.errors = []
-        self.phases = [] if p.get("phase") is None else [(0, p["phase"])]
 
     def _pack(self, p):
         from runtime import StepObs
@@ -394,7 +416,9 @@ class PlusEpisode:
             self.frames.append(front_wrist(p["rgb"], p["wrist"]))
         finger = p["finger"] if p["finger"] is not None else 0.04
         return StepObs(step=self.steps, p=eef[:3], rpy=eef[3:6], q=q, finger=float(finger), cmd_gripper=self.cmd_gripper,
-                       rgb=p["rgb"], wrist=p["wrist"], depth=p["depth"], extrinsic=np.asarray(p["extrinsic"], dtype=float))
+                       rgb=p["rgb"], wrist=p["wrist"], depth=p["depth"], extrinsic=np.asarray(p["extrinsic"], dtype=float),
+                       wrist_depth=p.get("wrist_depth"), wrist_extrinsic=p.get("wrist_extrinsic"),
+                       wrist_K=p.get("wrist_intrinsics"))
 
     def step(self, action):
         action = np.asarray(action, dtype=np.float64).copy()
@@ -410,8 +434,6 @@ class PlusEpisode:
                     p[k] = p2[k]
             p.update({k: v for k, v in p2.items() if k not in ("terminated", "truncated", "status", "success")})
         self.last_packet = p
-        if p.get("phase") is not None and (not self.phases or self.phases[-1][1] != p["phase"]):
-            self.phases.append((self.steps, p["phase"]))           # simulator phase changes (diagnostics)
         if p.get("error_message"):
             self.errors.append({"step": self.steps, "error_message": str(p["error_message"])[:300]})
         st = p["status"]

@@ -1,0 +1,19 @@
+# VideoRepick M5 synthetic injection & appearance stress suite (18 runs)
+nudge_ep0 0 plus {"exec_nudge_step": 60, "exec_nudge_dx": 0.08, "exec_nudge_dy": 0.05}
+nudge_ep1 1 plus {"exec_nudge_step": 70, "exec_nudge_dx": -0.08, "exec_nudge_dy": 0.04}
+nudge_ep5 5 plus {"exec_nudge_step": 55, "exec_nudge_dx": 0.06, "exec_nudge_dy": -0.07}
+swap_ep3 3 plus {"exec_swap_step": 30}
+swap_ep11 11 plus {"exec_swap_step": 30}
+swap2_ep7 7 plus {"exec_swap_step": 30, "exec_swap2_step": 280}
+occ_ep0 0 plus {"tall_occluder": {"x": 0.02, "y": 0.04, "hx": 0.025, "hy": 0.05, "top": 0.30}}
+occ_ep3 3 plus {"tall_occluder": {"x": 0.05, "y": -0.05, "hx": 0.025, "hy": 0.06, "top": 0.30}}
+rec_grey_ep1 1 plus {"recolour": "grey"}
+rec_white_ep4 4 plus {"recolour": "white"}
+rec_blue_ep6 6 plus {"recolour": "blue"}
+patches_ep1 1 plus {"light_patches": true}
+dim_ep1 1 plus {"light": "dim"}
+bright_ep2 2 plus {"light": "bright"}
+tint_ep8 8 plus {"light": "tint_warm"}
+dnoise_ep10 10 plus {"depth_noise": 5.0}
+combo_appear_ep1 1 plus {"recolour": "grey", "light_patches": true, "light": "dim"}
+combo_occ_nudge_ep0 0 plus {"tall_occluder": {"x": 0.02, "y": 0.04, "hx": 0.025, "hy": 0.05, "top": 0.30}, "exec_nudge_step": 60, "exec_nudge_dx": 0.08, "exec_nudge_dy": 0.05}

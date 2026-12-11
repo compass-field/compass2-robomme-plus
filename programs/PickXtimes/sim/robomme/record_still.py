@@ -2,7 +2,7 @@
 """Hold the robot still and record the first steps of episodes, as material for in-episode image predicates.
 
 Usage:
-  record_still.py --task PickHighlight --episodes 0,2 --steps 120 --out <dir>
+  record_still.py --task <Task> --episodes 0,2 --steps 120 --out <dir>
 
 Writes <out>/<task>_ep<id>_still.png (eight sampled frames) and .npz (RGB and depth of every step), and
 prints the region table detected at reset. Inspect the frames before writing an image rule.
@@ -24,8 +24,8 @@ ap.add_argument("--out", required=True)
 args = ap.parse_args()
 builder = make_builder(args.task)
 for ep_id in [int(x) for x in args.episodes.split(",")]:
-    if os.environ.get("COMPASS_ROBOT") == "stick":
-        from stick_runtime import StickEpisode as EpisodeCls
+    if os.environ.get("COMPASS_ROBOT") == "tool":
+        from tool_runtime import ToolEpisode as EpisodeCls
     else:
         EpisodeCls = Episode
     ep = EpisodeCls(builder, ep_id, client=None, video=True)

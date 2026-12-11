@@ -16,7 +16,8 @@ Reports per transform: frames whose object count equals the expected count, mean
 agreement for matched objects (appearance changes only; the name should follow the recolouring), suspect false
 positives (objects touching the robot mask above 8 cm; objects taller than 0.12 m kept) and exceptions.
 
-Usage: geo_stress.py --out DIR [--per-ep 3] [--tasks A,B]
+Usage: geo_stress.py --out DIR [--per-ep 3] [--glob '<dev dir>/demos/h5/*.h5']
+(default glob: $COMPASS_DEMO_GLOB, else the demos of this checkout's own dev dir)
 """
 import argparse, glob, json, os, sys, time, traceback
 from pathlib import Path
@@ -168,6 +169,7 @@ def match_colours(a, b):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--out", required=True)
+    ap.add_argument("--glob", default=os.environ.get("COMPASS_DEMO_GLOB", str(Path(__file__).resolve().parents[5] / "demos" / "h5" / "*.h5")))
     ap.add_argument("--tasks", default="")
     ap.add_argument("--kw", default="{}", help="JSON keyword arguments for plus_geo.detect")
     a = ap.parse_args()
@@ -178,7 +180,7 @@ def main():
                  "exc": 0, "added": 0} for k in TRANSFORMS}
     base_fp = {"rob_fp": 0, "tall_fp": 0, "frames": 0}
     rows = []
-    for path in sorted(glob.glob(os.environ.get("ROBOMME_PLUS_DEMOS_GLOB", "./demos/*/h5/*.h5"))):
+    for path in sorted(glob.glob(a.glob)):
         task = os.path.basename(path)[len("record_dataset_"):-3]
         if want and task not in want:
             continue

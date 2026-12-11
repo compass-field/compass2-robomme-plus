@@ -13,7 +13,7 @@ FallbackLadder: one decision step with the rungs
              those keep the best remembered guess, marked uncertain, instead).
 
     ladder = FallbackLadder(log=print)
-    d = ladder.decide("which container hides red", needs_memory=True,
+    d = ladder.decide("which object is the remembered target", needs_memory=True,
                       evidence=Evidence(k_tracker, tracker_health(h)),
                       ask=lambda: sheet.ask(q, cands, o.rgb, keys, hint=str(k_tracker), n_answers=1))
     d.route in {"evidence", "model", "heuristic", "memory_guess", "policy"}; d.value; d.uncertain

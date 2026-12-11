@@ -1,0 +1,17 @@
+{
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["method", "tool_region", "cube_region", "target_region", "aux_region", "confident", "notes"],
+  "properties": {
+    "method": {
+      "type": "string",
+      "enum": ["hook", "poke", "scoop", "ball", "cue", "peg_push", "gripper_push", "grasp_putdown"]
+    },
+    "tool_region": {"type": "integer", "description": "overlay_geo.png candidate ID of tool/ball/cue to grasp, or 0 if none"},
+    "cube_region": {"type": "integer", "description": "overlay_geo.png candidate ID of the cube"},
+    "target_region": {"type": "integer", "description": "overlay_geo.png candidate ID of the flat target disc"},
+    "aux_region": {"type": "integer", "description": "overlay_geo.png candidate ID of ramp (ball) or cue/bridge (cue), or 0"},
+    "confident": {"type": "boolean"},
+    "notes": {"type": "string"}
+  }
+}

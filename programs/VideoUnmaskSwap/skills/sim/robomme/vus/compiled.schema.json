@@ -1,0 +1,47 @@
+{
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "targets",
+    "confident",
+    "notes"
+  ],
+  "properties": {
+    "targets": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "colour",
+          "mode",
+          "region_ids"
+        ],
+        "properties": {
+          "colour": {
+            "type": "string"
+          },
+          "mode": {
+            "type": "string",
+            "enum": [
+              "one",
+              "all"
+            ]
+          },
+          "region_ids": {
+            "type": "array",
+            "items": {
+              "type": "integer"
+            }
+          }
+        }
+      }
+    },
+    "confident": {
+      "type": "boolean"
+    },
+    "notes": {
+      "type": "string"
+    }
+  }
+}

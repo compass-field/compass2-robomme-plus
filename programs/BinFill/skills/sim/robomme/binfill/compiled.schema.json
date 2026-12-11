@@ -1,7 +1,11 @@
-{"type": "object", "additionalProperties": false,
- "required": ["counts", "bin", "bin_hole", "button", "cubes", "notes"],
- "properties": {
-  "counts": {"type": "object", "additionalProperties": false, "required": ["red", "green", "blue"],
-             "properties": {"red": {"type": "integer"}, "green": {"type": "integer"}, "blue": {"type": "integer"}}},
-  "bin": {"type": "integer"}, "bin_hole": {"type": "integer"}, "button": {"type": "integer"},
-  "cubes": {"type": "array", "items": {"type": "integer"}}, "notes": {"type": "string"}}}
+{
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["bin_region", "button_region", "confident", "notes"],
+  "properties": {
+    "bin_region": {"type": "integer", "description": "region id of the open bin (box with square hole)"},
+    "button_region": {"type": "integer", "description": "region id of the stop button (flat base with round cap)"},
+    "confident": {"type": "boolean"},
+    "notes": {"type": "string", "description": "one short sentence summarizing visual evidence"}
+  }
+}

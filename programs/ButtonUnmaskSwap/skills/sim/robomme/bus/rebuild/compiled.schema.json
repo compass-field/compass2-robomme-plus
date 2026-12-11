@@ -1,0 +1,21 @@
+{
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "target_region",
+    "confident",
+    "notes"
+  ],
+  "properties": {
+    "target_region": {
+      "type": "integer",
+      "description": "region id of the container currently hiding the target cube"
+    },
+    "confident": {
+      "type": "boolean"
+    },
+    "notes": {
+      "type": "string"
+    }
+  }
+}

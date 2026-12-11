@@ -52,6 +52,9 @@ class StepObs:
     wrist: np.ndarray        # wrist camera image
     depth: np.ndarray        # front camera depth, millimetres
     extrinsic: np.ndarray    # front camera world-to-camera extrinsic (3x4)
+    wrist_depth: np.ndarray = None       # wrist camera depth, millimetres (Plus adapter only; None elsewhere)
+    wrist_extrinsic: np.ndarray = None   # wrist camera world-to-camera extrinsic (3x4, OpenCV axes)
+    wrist_K: np.ndarray = None           # wrist camera intrinsics (3x3)
 
     @property
     def state8(self):
@@ -185,12 +188,13 @@ def slerp_limited(q0, q1, max_angle):
     return out / np.linalg.norm(out)
 
 
-def cartesian_to_joint(ep: Episode, o: StepObs, points, grippers, counts, quats=None, goal_quat=None) -> np.ndarray:
+def cartesian_to_joint(ep: Episode, o: StepObs, points, grippers, counts, target_quats=None) -> np.ndarray:
     """Convert end-effector positions into joint-space actions through IK.
 
-    This implements the orientation term of the field: corrections turn the gripper back toward the
-    stage orientation (the top-down home orientation the policy starts from) by at most ROT_STEP per
-    action. When IK has no solution, the previous joint solution is repeated and counted as `ik_fail`.
+    This implements the orientation term of the field: corrections turn the gripper toward `target_quats`
+    if provided, else toward the top-down home orientation (`ep.home_quat` when `ep.restore_orientation`),
+    by at most ROT_STEP per action. When IK has no solution, the previous joint solution is repeated and
+    counted as `ik_fail`.
 
     Args:
         ep: The running episode (kinematics and home orientation).
@@ -198,24 +202,26 @@ def cartesian_to_joint(ep: Episode, o: StepObs, points, grippers, counts, quats=
         points: End-effector positions, world frame, metres.
         grippers: Gripper command per point (+1 open, -1 closed).
         counts: Counter updated in place.
-        quats: Optional orientation per point (base frame, w x y z), e.g. from a channel stage whose path turns
-            a held tool; then each orientation is used as given instead of the turn toward the home orientation.
+        target_quats: Optional sequence of target quaternions (w, x, y, z), one per point.
 
     Returns:
         Array of shape (len(points), 8): 7 joint angles and the gripper command per action.
     """
-    q_now = ep.kin.fk_pose(o.q)[1]
+    prev_q = ep.kin.fk_pose(o.q)[1]
     seed, out = o.q, []
     for k, (p, g) in enumerate(zip(points, grippers), start=1):
-        if quats is not None:
-            quat = quats[k - 1]
+        tq = None if target_quats is None else target_quats[k - 1]
+        if tq is not None:
+            quat = slerp_limited(prev_q, tq, ROT_STEP)
+        elif ep.restore_orientation:
+            quat = slerp_limited(prev_q, ep.home_quat, ROT_STEP)
         else:
-            goal = ep.home_quat if goal_quat is None else goal_quat
-            quat = slerp_limited(q_now, goal, k * ROT_STEP) if ep.restore_orientation else q_now
+            quat = prev_q
         sol = ep.kin.ik(p, quat, seed)
         if sol is None:
             counts["ik_fail"] += 1
             sol = seed
+        prev_q = quat
         seed = sol
         out.append(np.concatenate([sol, [g]]))
     return np.array(out)
@@ -223,8 +229,10 @@ def cartesian_to_joint(ep: Episode, o: StepObs, points, grippers, counts, quats=
 
 # COMPASS (adaptive W_k) by default; COMPASS_FIELD_CONTACT=0 selects COMPASS (fixed W_k).
 FIELD_CONTACT = os.environ.get("COMPASS_FIELD_CONTACT", "1") != "0"
-CONTACT_PRIMITIVES = ("closes the gripper", "push the button")   # primitives in which the field makes contact itself
-WAYPOINT_NO_HANDOVER = ("retreat", "done")   # after the final release (VideoPlaceButton, MoveCube, VideoPlaceOrder)
+# Substrings of forced-primitive names in which the field makes contact itself (closing the gripper, a pressing or
+# pushing contact). A task field names such primitives so that one of these substrings appears, or appends its own.
+CONTACT_PRIMITIVES = ["closes the gripper", "contact"]
+WAYPOINT_NO_HANDOVER = ("retreat", "done")   # stage names after the final release (no hand-over pose)
 
 
 def stage_geometry(stage) -> dict:
@@ -264,7 +272,17 @@ def run_episode(ep: Episode, task, mode: str = "field", max_steps: int = 1300, l
         2 field primitive).
     """
     client = ep.client
-    resp = client.reset()
+    for attempt in range(3):
+        try:
+            resp = client.reset()
+            break
+        except Exception as exc:     # noqa: BLE001 - a dropped policy connection before the first step
+            if attempt == 2 or getattr(ep, "reconnect", None) is None:
+                raise
+            if log:
+                log(f"policy reset failed ({exc!r}); reconnecting")
+            time.sleep(5)
+            client = ep.client = ep.reconnect()
     while not resp.get("reset_finished", False):
         time.sleep(0.1)
     plan = collections.deque()
@@ -302,7 +320,7 @@ def run_episode(ep: Episode, task, mode: str = "field", max_steps: int = 1300, l
                               "reason": "field primitive: " + forced["name"], "start": o.p.round(4).tolist(),
                               "geom": geom_id(task.stage()),
                               "corr": np.round(np.asarray(forced["points"], dtype=float), 3).tolist()})
-            plan.extend(cartesian_to_joint(ep, o, forced["points"], forced["grippers"], counts))
+            plan.extend(cartesian_to_joint(ep, o, forced["points"], forced["grippers"], counts, target_quats=forced.get("quats")))
             plan_src = 2
         if not plan and staged and hasattr(task, "before_query"):
             new = task.before_query(o)
@@ -332,7 +350,8 @@ def run_episode(ep: Episode, task, mode: str = "field", max_steps: int = 1300, l
                                       "reason": "field primitive: waypoint to the stage goal", "start": o.p.round(4).tolist(),
                                       "geom": geom_id(stage), "corr": np.round(np.asarray(pts), 3).tolist()})
                     grip = stage.gripper if stage.gripper is not None else o.cmd_gripper
-                    plan.extend(cartesian_to_joint(ep, o, pts, [grip] * len(pts), counts))
+                    tq = None if getattr(stage, "target_quat", None) is None else [stage.target_quat] * len(pts)
+                    plan.extend(cartesian_to_joint(ep, o, pts, [grip] * len(pts), counts, target_quats=tq))
                     plan_src = 2
         if not plan:
             stage = task.stage() if staged else None
@@ -354,9 +373,8 @@ def run_episode(ep: Episode, task, mode: str = "field", max_steps: int = 1300, l
                     dec["correction"] = cinfo
                     dec["corr"] = np.round(path, 3).tolist()
                     grip = stage.gripper if stage.gripper is not None else o.cmd_gripper
-                    quats = stage.quats_for(path) if hasattr(stage, "quats_for") else None
-                    chunk = cartesian_to_joint(ep, o, path, [grip] * len(path), counts, quats=quats,
-                                               goal_quat=getattr(stage, "quat", None))
+                    tq = None if getattr(stage, "target_quat", None) is None else [stage.target_quat] * len(path)
+                    chunk = cartesian_to_joint(ep, o, path, [grip] * len(path), counts, target_quats=tq)
                     plan_src = 1
                 decisions.append(dec)
                 if hasattr(task, "on_decision"):
@@ -391,14 +409,6 @@ def run_episode(ep: Episode, task, mode: str = "field", max_steps: int = 1300, l
                     log(f"  step {ep.steps}: {', '.join(new)}")
                 if task.stage_changed():
                     plan.clear()
-            if getattr(task, "policy_reset_request", False):
-                # the task saw the simulator start a new trial: the policy's episode memory starts again too
-                task.policy_reset_request = False
-                plan.clear()
-                resp = client.reset()
-                while not resp.get("reset_finished", False):
-                    time.sleep(0.1)
-                counts["policy_resets"] += 1
     return {"status": ep.status, "steps": ep.steps, "counts": dict(counts), "events": events,
             "decisions": decisions, "geoms": geoms, "trace": trace, "wall_s": round(time.time() - t0, 1),
             "extrinsic": np.round(ep.obs.extrinsic, 6).tolist(), "field_contact": FIELD_CONTACT,

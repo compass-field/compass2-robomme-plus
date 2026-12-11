@@ -1,0 +1,15 @@
+{
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["target_color", "first_side", "second_side", "num_repeats", "target_region", "button_region", "confident", "notes"],
+  "properties": {
+    "target_color": {"type": "string", "description": "colour of the target cube to pick up"},
+    "first_side": {"type": "string", "enum": ["right", "left"]},
+    "second_side": {"type": "string", "enum": ["right", "left"]},
+    "num_repeats": {"type": "integer", "minimum": 1, "maximum": 20},
+    "target_region": {"type": "integer", "description": "region id of the target cube to pick up"},
+    "button_region": {"type": "integer", "description": "region id of the stop button"},
+    "confident": {"type": "boolean"},
+    "notes": {"type": "string", "description": "one short sentence with the decisive evidence"}
+  }
+}

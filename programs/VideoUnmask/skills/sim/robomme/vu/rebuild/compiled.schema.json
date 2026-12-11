@@ -1,0 +1,22 @@
+{
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "target_region",
+    "confident",
+    "notes"
+  ],
+  "properties": {
+    "target_region": {
+      "type": "integer",
+      "description": "Region id from the current region table for the target container"
+    },
+    "confident": {
+      "type": "boolean"
+    },
+    "notes": {
+      "type": "string",
+      "description": "one short sentence: decisive evidence"
+    }
+  }
+}

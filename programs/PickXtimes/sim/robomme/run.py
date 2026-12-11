@@ -2,8 +2,10 @@
 """Run RoboMME episodes in one arm: the bare policy, or the policy with the compiled task field.
 
 Usage:
-  run.py --task PickXtimes --episodes 0-11 --mode policy --out <dir>
-  run.py --task PickXtimes --episodes 0-11 --mode field --compiled <dir with ep<id>/compiled.json> --out <dir>
+  run.py --task <Task> --episodes 0-11 --mode policy --out <dir>
+  run.py --task <Task> --episodes 0-11 --mode field --compiled <dir with <Task>/ep<id>/compiled.json> --out <dir>
+
+The task field class comes from the task registry (tasks/registry.py); see tasks/template.py.
 
 Results are appended to <out>/runs.jsonl, so an interrupted run resumes where it stopped; per-episode
 records and videos go to <out>/ep<id>_<mode>.*. The policy is queried through the websocket policy
@@ -27,11 +29,7 @@ if os.environ.get("ROBOMME_POLICY_REPO"):
     sys.path.insert(0, os.path.join(os.environ["ROBOMME_POLICY_REPO"], "examples", "robomme"))
 from openpi_client import websocket_client_policy as wcp  # noqa: E402
 
-# Registered task modules; other tasks resolve by convention (tasks/<task>.py, class <Task>Field).
-TASKS = {"PickXtimes": ("tasks.pickxtimes", "PickXtimesField"),
-         "VideoUnmaskSwap": ("tasks.videounmask", "VideoUnmaskField"),
-         "VideoUnmask": ("tasks.videounmask", "VideoUnmaskField"),
-         "PickHighlight": ("tasks.pickhighlight", "PickHighlightField")}
+from tasks import registry  # noqa: E402
 
 
 def parse_eps(text):
@@ -55,8 +53,8 @@ def main():
     ap.add_argument("--no-video", action="store_true")
     ap.add_argument("--task-opts", default="{}", help="JSON keyword options for the task field")
     ap.add_argument("--no-orientation", action="store_true", help="corrections keep the current orientation")
-    ap.add_argument("--robot", choices=("auto", "gripper", "stick"), default="auto",
-                    help="auto: the task class attribute ROBOT, default gripper")
+    ap.add_argument("--robot", choices=("auto", "gripper", "tool"), default="auto",
+                    help="auto: the registry entry's robot (default gripper)")
     args = ap.parse_args()
     args.out.mkdir(parents=True, exist_ok=True)
     runs = args.out / "runs.jsonl"
@@ -64,15 +62,12 @@ def main():
     if runs.exists():
         done = {(r["episode"], r["mode"]) for r in map(json.loads, runs.read_text().splitlines()) if r.get("status") and r["status"] != "error"}
     builder = make_builder(args.task)
-    mod, cls_name = TASKS.get(args.task, (f"tasks.{args.task.lower()}", f"{args.task}Field"))
+    spec = registry.TASKS.get(args.task)          # None: bare-policy runs of a task that is not registered yet
     robot = args.robot
-    if robot == "auto":      # the task class names its robot; a task without a module uses the gripper robot
-        try:
-            robot = getattr(getattr(importlib.import_module(mod), cls_name), "ROBOT", "gripper")
-        except ImportError:
-            robot = "gripper"
-    if robot == "stick":
-        from stick_runtime import StickEpisode as EpisodeCls
+    if robot == "auto":
+        robot = spec.robot if spec is not None else "gripper"
+    if robot == "tool":
+        from tool_runtime import ToolEpisode as EpisodeCls
     else:
         EpisodeCls = Episode
     client = wcp.MMEVLAWebsocketClientPolicy("127.0.0.1", args.port)
@@ -102,10 +97,12 @@ def main():
                     if len(now) == len(regions) else float("inf")
                 if drift > 0.005:
                     raise RuntimeError(f"reset scene differs from the compiled one (drift {drift})")
-                # Unregistered tasks resolve by convention: tasks/<task lower-case>.py, class <Task>Field.
-                module, cls = TASKS.get(args.task, (f"tasks.{args.task.lower()}", f"{args.task}Field"))
+                spec = registry.get(args.task)
+                if not spec.orig_field:
+                    raise RuntimeError(f"{args.task}: the registry entry names no original-RoboMME field class")
+                module, cls = spec.orig_field.split(":")
                 task = getattr(importlib.import_module(module), cls)(compiled, regions, ep.instruction,
-                                                                          **json.loads(args.task_opts))
+                                                                     **json.loads(args.task_opts))
                 rec["compiled"] = compiled
             print(f"[{args.task} ep{ep_id} {args.mode}] {ep.instruction}", flush=True)
             res = run_episode(ep, task, mode=args.mode, log=lambda s: print(s, flush=True))

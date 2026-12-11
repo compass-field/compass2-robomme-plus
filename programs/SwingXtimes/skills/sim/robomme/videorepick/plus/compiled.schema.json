@@ -1,2 +1,0 @@
-{"type": "object", "additionalProperties": false, "required": ["repeat", "notes"],
- "properties": {"repeat": {"type": "integer"}, "notes": {"type": "string"}}}

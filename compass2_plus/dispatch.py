@@ -92,7 +92,10 @@ def cmd_run(a):
     if not a.no_verify:
         check_program(task)
     revision = a.revision or task.commit
-    argv = [a.python, task.runner, "--episode", str(a.episode), "--revision", revision, "--out", str(a.out)]
+    argv = [a.python, task.runner]
+    if task.runner == "plus_run.py":
+        argv += ["--task", task.name]
+    argv += ["--episode", str(a.episode), "--revision", revision, "--out", str(a.out)]
     if a.no_video:
         argv.append("--no-video")
     env = program_env(inline_images=a.inline_images)

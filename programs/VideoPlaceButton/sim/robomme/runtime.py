@@ -52,6 +52,9 @@ class StepObs:
     wrist: np.ndarray        # wrist camera image
     depth: np.ndarray        # front camera depth, millimetres
     extrinsic: np.ndarray    # front camera world-to-camera extrinsic (3x4)
+    wrist_depth: np.ndarray = None       # wrist camera depth, millimetres (Plus adapter only; None elsewhere)
+    wrist_extrinsic: np.ndarray = None   # wrist camera world-to-camera extrinsic (3x4, OpenCV axes)
+    wrist_K: np.ndarray = None           # wrist camera intrinsics (3x3)
 
     @property
     def state8(self):
@@ -217,8 +220,10 @@ def cartesian_to_joint(ep: Episode, o: StepObs, points, grippers, counts) -> np.
 
 # COMPASS (adaptive W_k) by default; COMPASS_FIELD_CONTACT=0 selects COMPASS (fixed W_k).
 FIELD_CONTACT = os.environ.get("COMPASS_FIELD_CONTACT", "1") != "0"
-CONTACT_PRIMITIVES = ("closes the gripper", "push the button")   # primitives in which the field makes contact itself
-WAYPOINT_NO_HANDOVER = ("retreat", "done")   # after the final release (VideoPlaceButton, MoveCube, VideoPlaceOrder)
+# Substrings of forced-primitive names in which the field makes contact itself (closing the gripper, a pressing or
+# pushing contact). A task field names such primitives so that one of these substrings appears, or appends its own.
+CONTACT_PRIMITIVES = ["closes the gripper", "contact"]
+WAYPOINT_NO_HANDOVER = ("retreat", "done")   # stage names after the final release (no hand-over pose)
 
 
 def stage_geometry(stage) -> dict:
@@ -258,7 +263,17 @@ def run_episode(ep: Episode, task, mode: str = "field", max_steps: int = 1300, l
         2 field primitive).
     """
     client = ep.client
-    resp = client.reset()
+    for attempt in range(3):
+        try:
+            resp = client.reset()
+            break
+        except Exception as exc:     # noqa: BLE001 - a dropped policy connection before the first step
+            if attempt == 2 or getattr(ep, "reconnect", None) is None:
+                raise
+            if log:
+                log(f"policy reset failed ({exc!r}); reconnecting")
+            time.sleep(5)
+            client = ep.client = ep.reconnect()
     while not resp.get("reset_finished", False):
         time.sleep(0.1)
     plan = collections.deque()

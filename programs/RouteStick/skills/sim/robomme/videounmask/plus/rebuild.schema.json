@@ -1,9 +1,0 @@
-{
-  "type": "object",
-  "properties": {
-    "containers": {"type": "array", "items": {"type": "integer"}},
-    "notes": {"type": "string"}
-  },
-  "required": ["containers", "notes"],
-  "additionalProperties": false
-}

@@ -1,3 +1,0 @@
-{"type": "object", "additionalProperties": false,
- "required": ["place_target", "confident", "notes"],
- "properties": {"place_target": {"type": "integer"}, "confident": {"type": "boolean"}, "notes": {"type": "string"}}}

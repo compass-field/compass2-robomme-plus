@@ -1,0 +1,11 @@
+{
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["target_regions", "board_regions", "confident", "notes"],
+  "properties": {
+    "target_regions": {"type": "array", "items": {"type": "integer"}, "description": "region ids of the circular targets ordered from left to right in the front image"},
+    "board_regions": {"type": "array", "items": {"type": "integer"}, "description": "region ids of the vertical obstacle boards ordered from left to right in the front image"},
+    "confident": {"type": "boolean"},
+    "notes": {"type": "string"}
+  }
+}

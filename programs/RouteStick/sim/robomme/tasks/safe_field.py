@@ -1,16 +1,11 @@
-"""Never raise out of an episode: guards around a Plus task field, and the policy fallback stage (shared module).
+"""Never raise out of an episode: a guard around a Plus task field, and the policy fallback stage.
 
-Two guards with the same purpose (merged from vu-plus-v2 and vus-plus-v2; each task keeps its own behaviour):
-
-- `SafeField(field, instruction, log, why=None)` (VideoUnmaskSwap, RouteStick): forwards every call the runtime makes
-  (stage, stage_changed, update, forced_plan, before_query, gripper, on_decision, ledger). The first exception in any
-  of them is logged and the episode continues with the policy alone: the stage becomes `policy_stage(p, prompt)` (the
-  task instruction as the prompt and a workspace that contains every chunk), no field primitives, the policy's
-  gripper. `SafeField(None, instruction, log, why=...)` is that policy fallback from the first step.
-- `TaskGuard(task, instruction, log)` (VideoUnmask; imported there as SafeField): on the first exception it switches
-  to `PolicyOnly(instruction)` for the rest of the episode. `PolicyOnly(instruction)` is the same stage from the start.
-
-`policy_stage(prompt)` (one argument) gives the VideoUnmask fallback stage, `policy_stage(p, prompt)` the other.
+`SafeField(field, instruction, log)` forwards every call the runtime makes (stage, stage_changed, update,
+forced_plan, before_query, gripper, on_decision, ledger). The first exception in any of them is logged and the
+episode continues with the policy alone: the stage becomes `policy_stage` (the task instruction as the prompt and a
+workspace that contains every chunk, so nothing is rejected), there are no field primitives and the gripper command
+is the policy's. `SafeField(None, instruction, log, why=...)` is that policy fallback from the first step (the
+runner uses it when no field could be built).
 """
 from __future__ import annotations
 
@@ -21,110 +16,7 @@ import numpy as np
 from field import Stage, Workspace
 
 
-def policy_stage(*args, **kw) -> Stage:
-    """The policy fallback stage: `policy_stage(prompt)` or `policy_stage(p, prompt, name="policy")`."""
-    if len(args) == 1 and not kw and isinstance(args[0], str):
-        return _policy_stage_vu(args[0])
-    return _policy_stage_vus(*args, **kw)
-
-def _policy_stage_vu(prompt: str) -> Stage:
-    """A stage that hands every step to the policy: an unbounded workspace, no bumps, the given prompt."""
-    return Stage("policy (fallback)", goal=np.array([0.0, 0.0, 0.2]), sigma=np.array([1.0, 1.0, 1.0]),
-                 workspace=Workspace(centre=np.zeros(3), radius=100.0, z_max=100.0), bumps=[], prompt=prompt,
-                 gripper=None)
-
-
-class PolicyOnly:
-    """The degenerate field: the policy with the task prompt for the whole episode."""
-
-    def __init__(self, instruction: str, reason: str = ""):
-        self._stage = _policy_stage_vu(instruction)
-        self.reason = reason
-
-    def stage(self):
-        return self._stage
-
-    def forced_plan(self, o):
-        return None
-
-    def before_query(self, o):
-        return []
-
-    def gripper(self, o, cmd):
-        return cmd
-
-    def update(self, o):
-        return []
-
-    def stage_changed(self):
-        return False
-
-    def ledger(self):
-        return {"policy_only": True, "reason": self.reason}
-
-
-class TaskGuard:
-    """Forward to `task`; on its first exception switch to PolicyOnly(instruction) for the rest of the episode."""
-
-    def __init__(self, task, instruction: str, log=None):
-        self.task = task
-        self.fallback = None
-        self.instruction = instruction
-        self.log = log or (lambda m: None)
-        self.errors = []
-        self._changed = False
-
-    def __getattr__(self, name):          # attributes the runner reads (occluders, tracker, ...)
-        return getattr(self.__dict__["task"], name)
-
-    def _call(self, name, default, *args):
-        if self.fallback is None:
-            try:
-                return getattr(self.task, name)(*args)
-            except Exception as exc:
-                tb = traceback.format_exc()
-                self.errors.append({"method": name, "error": repr(exc), "traceback": tb})
-                self.log(f"field exception in {name}: {exc!r}; the policy acts on the task instruction from now on\n{tb}")
-                self.fallback = PolicyOnly(self.instruction, reason=f"field exception in {name}: {exc!r}")
-                self._changed = True
-        return getattr(self.fallback, name)(*args) if hasattr(self.fallback, name) else default
-
-    def stage(self):
-        return self._call("stage", None)
-
-    def forced_plan(self, o):
-        return self._call("forced_plan", None, o)
-
-    def before_query(self, o):
-        return self._call("before_query", [], o)
-
-    def gripper(self, o, cmd):
-        return self._call("gripper", cmd, o, cmd)
-
-    def update(self, o):
-        return self._call("update", [], o)
-
-    def stage_changed(self):
-        if self._changed:
-            self._changed = False
-            return True
-        return self._call("stage_changed", False)
-
-    def on_decision(self, dec):
-        if self.fallback is None and hasattr(self.task, "on_decision"):
-            self._call("on_decision", None, dec)
-
-    def ledger(self):
-        try:
-            led = self.task.ledger()
-        except Exception as exc:
-            led = {"ledger_error": repr(exc)}
-        if isinstance(led, dict) and self.errors:
-            led = dict(led, field_errors=[{k: e[k] for k in ("method", "error")} for e in self.errors])
-        return led
-
-
-def _policy_stage_vus(p, prompt: str, name: str = "policy") -> Stage:
+def policy_stage(p, prompt: str, name: str = "policy") -> Stage:
     """A stage that hands every step to the policy: the workspace contains the whole reachable space."""
     p = np.asarray(p if p is not None else [0.0, 0.0, 0.3], dtype=float)
     return Stage(name, p, [1.0] * 3, Workspace(p, 10.0, 10.0), [], prompt=prompt, gripper=1.0)
@@ -167,7 +59,7 @@ class SafeField:
 
     def _policy(self):
         if self._stage is None:
-            self._stage = _policy_stage_vus(self._p, self.instruction)
+            self._stage = policy_stage(self._p, self.instruction)
         return self._stage
 
     # ---- the runtime's interface

@@ -1,5 +1,22 @@
-{"type": "object", "additionalProperties": false,
- "required": ["route", "sides", "notes"],
- "properties": {"route": {"type": "array", "items": {"type": "integer", "minimum": 0, "maximum": 4}},
-  "sides": {"type": "array", "items": {"type": "string", "enum": ["far", "near"]}},
-  "notes": {"type": "string"}}}
+{
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["start_target", "hops", "confident", "notes"],
+  "properties": {
+    "start_target": {"type": "integer", "description": "0-based index of the starting circular target (matching the cyan numbers 0..N-1 on route_keys.png)"},
+    "hops": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["to_target", "side"],
+        "properties": {
+          "to_target": {"type": "integer", "description": "0-based index of the next target visited"},
+          "side": {"type": "string", "enum": ["front", "back"], "description": "which side of the obstacle board the stick/white trail passed on in the front camera image: front (lower in image, closer to camera) or back (higher in image, closer to robot base)"}
+        }
+      }
+    },
+    "confident": {"type": "boolean"},
+    "notes": {"type": "string", "description": "brief decisive visual evidence"}
+  }
+}

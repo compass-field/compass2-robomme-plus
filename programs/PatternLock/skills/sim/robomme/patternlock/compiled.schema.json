@@ -1,4 +1,14 @@
-{"type": "object", "additionalProperties": false,
- "required": ["sequence", "tracker_agrees", "notes"],
- "properties": {"sequence": {"type": "array", "items": {"type": "integer"}},
-  "tracker_agrees": {"type": "boolean"}, "notes": {"type": "string"}}}
+{
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["pattern_ids", "confident", "notes"],
+  "properties": {
+    "pattern_ids": {
+      "type": "array",
+      "items": {"type": "integer"},
+      "description": "Ordered sequence of numbered grid targets traced in the conditioning video"
+    },
+    "confident": {"type": "boolean"},
+    "notes": {"type": "string", "description": "One short sentence summarizing the decisive evidence"}
+  }
+}

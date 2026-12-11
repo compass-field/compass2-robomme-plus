@@ -1,4 +1,0 @@
-{"type": "object", "additionalProperties": false,
- "required": ["target_cube", "button", "repeat", "start_side", "notes"],
- "properties": {"target_cube": {"type": "integer"}, "button": {"type": "integer"}, "repeat": {"type": "integer"},
-  "start_side": {"type": "string", "enum": ["right", "left"]}, "notes": {"type": "string"}}}

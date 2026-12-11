@@ -1,3 +1,11 @@
-{"type": "object", "additionalProperties": false, "required": ["button", "cubes", "notes"],
- "properties": {"button": {"type": "integer"}, "cubes": {"type": "array", "items": {"type": "integer"}},
-  "notes": {"type": "string"}}}
+{
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["button_region", "highlighted_regions", "confident", "notes"],
+  "properties": {
+    "button_region": {"type": "integer", "description": "Region id of the push button"},
+    "highlighted_regions": {"type": "array", "items": {"type": "integer"}, "description": "Region ids of all highlighted cubes"},
+    "confident": {"type": "boolean"},
+    "notes": {"type": "string", "description": "One short sentence stating the decisive visual evidence"}
+  }
+}

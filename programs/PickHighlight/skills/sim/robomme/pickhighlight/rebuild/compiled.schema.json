@@ -1,0 +1,10 @@
+{
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["remaining_regions", "confident", "notes"],
+  "properties": {
+    "remaining_regions": {"type": "array", "items": {"type": "integer"}, "description": "Current region ids of remaining unpicked highlighted cubes"},
+    "confident": {"type": "boolean"},
+    "notes": {"type": "string", "description": "One short sentence stating the decisive evidence"}
+  }
+}

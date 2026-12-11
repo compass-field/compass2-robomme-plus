@@ -1,3 +1,0 @@
-{"type": "object", "additionalProperties": false,
- "required": ["button", "final_press", "notes"],
- "properties": {"button": {"type": "integer"}, "final_press": {"type": "boolean"}, "notes": {"type": "string"}}}

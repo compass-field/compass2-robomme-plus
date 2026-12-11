@@ -1,2 +1,0 @@
-{"type": "object", "additionalProperties": false, "required": ["highlighted", "notes"],
- "properties": {"highlighted": {"type": "array", "items": {"type": "integer"}}, "notes": {"type": "string"}}}

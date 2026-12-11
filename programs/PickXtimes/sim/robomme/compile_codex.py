@@ -5,7 +5,7 @@ Each call goes through the `codex` CLI with the fine skill's compile prompt and 
 input, the event stream and the token usage are kept next to the decision.
 
 Usage:
-  compile_codex.py --skill ../../skills/sim/robomme/pickxtimes --resets <resets>/<Task> --episodes 0-11 [--effort medium]
+  compile_codex.py --skill ../../skills/sim/robomme/<task> --resets <resets>/<Task> --episodes 0-11 [--effort medium]
 
 Reads  <resets>/ep<id>/{meta.json, regions.txt, front.png, overlay.png}
 Writes <resets>/ep<id>/{compile_input.txt, compiled.json, compile_events.jsonl, compile_usage.json}

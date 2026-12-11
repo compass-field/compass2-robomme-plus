@@ -1,1 +1,1 @@
-{"verify_drop": true, "dwell_release": true, "recovery": true}
+{"max_model_calls": 6, "reserve_steps": 140}

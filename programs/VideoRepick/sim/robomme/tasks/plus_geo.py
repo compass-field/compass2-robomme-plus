@@ -5,8 +5,8 @@ a height above that plane, and the heights go into a world-frame height map (4 m
 table are objects; touching objects are split (by separate height levels, erosion cores, colour classes, and
 finally by the area of one object measured in the same frame). The robot is removed with its own kinematics (Panda
 forward kinematics from the joint state, base offset calibrated from the measured TCP), not with simulator
-segmentation. Tall components (pillars) are static structures and dropped by default; large ones (bins, boards,
-the peg box) are kept and labelled `large` so the caller decides. Colour is only an attribute: hue / saturation /
+segmentation. Tall components are static structures and dropped by default; large ones (receptacles, platforms,
+fixtures) are kept and labelled `large` so the caller decides. Colour is only an attribute: hue / saturation /
 value statistics and a name (white, grey and black included), optionally white-balanced on the robot's own white
 links (coloured lights).
 
@@ -41,11 +41,11 @@ DEFAULTS = dict(
     x_range=(-0.44, 0.40),  # m; world area searched (the robot base, x < -0.47, is outside)
     y_range=(-0.45, 0.45),
     min_area=0.00008,       # m^2; smaller components are noise (5 cells)
-    tall=0.12,              # m; components whose top is higher are static structures (pillars)
-    large=0.012,            # m^2; footprints larger than this are labelled `large` (bins, boards, boxes)
+    tall=0.12,              # m; components whose top is higher are static structures
+    large=0.012,            # m^2; footprints larger than this are labelled `large` (receptacles, platforms, boxes)
     drop=("tall", "fragment"),  # kinds dropped from Scene.objects (kept in Scene.dropped)
     fragment=0.15,          # components smaller than this fraction of one object's measured area are fragments
-    drop_xy=(),             # (xy, radius) discs whose components are dropped (caller-known buttons, bins, ...)
+    drop_xy=(),             # (xy, radius) discs whose components are dropped (caller-known fixtures)
     robot_margin=0.015,     # m; extra radius around the robot capsules
     split=True,             # split touching objects
     expected_area=None,     # m^2; area of one object if the caller knows it (else measured in the frame)
@@ -372,7 +372,7 @@ def fit_table(world, valid, min_points=200):
     if len(zz) < min_points:
         return (0.0, 0.0, 0.0), 0.0, "no table-height points; z = 0 assumed"
     hist, edges = np.histogram(zz, bins=np.arange(-0.08, 0.0801, 0.002))
-    # the table is the lowest strong peak (a raised board or many objects must not win)
+    # the table is the lowest strong peak (a raised platform or many objects must not win)
     strong = np.nonzero(hist >= 0.25 * hist.max())[0]
     k = int(strong[0])
     while k + 1 < len(hist) and hist[k + 1] > hist[k]:
@@ -612,10 +612,10 @@ def _split(m, hmap, cls, pix_cell, ny, a1, p):
     hs = hmap[m]
     if area > p["large"] * 1.5 or hs.max() > p["tall"]:
         return [(m, "")]
-    # a hollow object (a bin's rim around an unseen or low floor) is one object
+    # a hollow object (a receptacle's rim around an unseen or low floor) is one object
     if ndimage.binary_fill_holes(m).sum() > 1.15 * m.sum():
         return [(m, "")]
-    # 1) separate height levels: a low object against a taller one (cube beside a container)
+    # 1) separate height levels: a low object against a taller one (a small object beside a tall one)
     top = np.quantile(hs, 0.95)
     if top > 2 * p["level_gap"]:
         hi = m & (hmap > top - p["level_gap"])
@@ -629,7 +629,7 @@ def _split(m, hmap, cls, pix_cell, ny, a1, p):
             # (a ledge or rim of the same object sits at >= 60% of its top: not split)
             flat_lo = [b for b in big_lo if np.std(hmap[b]) < 0.006 and hmap[b].max() < top - p["level_gap"]
                        and np.quantile(hmap[b], 0.9) < 0.6 * top and not _inside(b, hi)
-                       and not _inside(hi, b)]        # (nor a cap standing on a pedestal: a button)
+                       and not _inside(hi, b)]        # (nor a cap standing on a pedestal)
             if flat_lo:
                 out = []
                 rest = m.copy()
@@ -647,7 +647,7 @@ def _split(m, hmap, cls, pix_cell, ny, a1, p):
             cores = [j + 1 for j, s in enumerate(sizes) if s >= max(2, 0.15 * max(sizes))]
             if len(cores) >= 2:
                 parts = _assign(m, [el == j for j in cores], "neck")
-                # every piece must be a plausible object (stars and rings have necks of their own)
+                # every piece must be a plausible object (concave shapes have necks of their own)
                 floor = 0.5 * a1 if a1 else 0.3 * max(pm.sum() * c * c for pm, _ in parts)
                 if len(parts) >= 2 and all(pm.sum() * c * c >= floor for pm, _ in parts):
                     return parts
@@ -656,7 +656,7 @@ def _split(m, hmap, cls, pix_cell, ny, a1, p):
     flat_idx = cells[:, 0] * ny + cells[:, 1]
     pc = pix_cell.ravel()
     sel = np.isin(pc, flat_idx)
-    if sel.sum() >= 12 and a1 and area > 1.4 * a1:      # (two-tone single objects, e.g. pegs, stay whole)
+    if sel.sum() >= 12 and a1 and area > 1.4 * a1:      # (two-tone single objects stay whole)
         ccls = cls.ravel()[sel]
         vals, cnt = np.unique(ccls, return_counts=True)
         big = [v for v, k in zip(vals, cnt) if v != 0 and k >= max(6, 0.2 * sel.sum())]
@@ -723,7 +723,7 @@ def _saddle(m, cores, hmap, top):
 
 
 def _inside(lo, hi, frac=0.5):
-    """Whether most of `lo` lies inside the convex hull of `hi` (a bin floor inside its rim)."""
+    """Whether most of `lo` lies inside the convex hull of `hi` (a receptacle floor inside its rim)."""
     try:
         from scipy.spatial import Delaunay
         H = np.argwhere(hi).astype(float)
@@ -920,7 +920,7 @@ class GeoTracker:
 
     def persistent(self, min_frac=0.9, max_disp=0.01):
         """Track ids present in at least `min_frac` of the frames that never moved more than `max_disp` (static
-        structures over a video: buttons, pillars, bins)."""
+        structures over a video: fixtures, tall structures, receptacles)."""
         n = max(1, self.frames)
         return [i for i, t in self.tracks.items() if t["seen"] >= min_frac * n and t["max_disp"] <= max_disp]
 

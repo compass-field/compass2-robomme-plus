@@ -188,7 +188,15 @@ def slerp_limited(q0, q1, max_angle):
     return out / np.linalg.norm(out)
 
 
-def cartesian_to_joint(ep: Episode, o: StepObs, points, grippers, counts, quats=None) -> np.ndarray:
+def quat_angle(q0, q1) -> float:
+    """Rotation angle (radians, in [0, pi]) between two unit quaternions."""
+    q0, q1 = np.asarray(q0, dtype=float), np.asarray(q1, dtype=float)
+    dot = abs(float(np.dot(q0, q1))) / max(float(np.linalg.norm(q0) * np.linalg.norm(q1)), 1e-12)
+    return float(2.0 * np.arccos(min(dot, 1.0)))
+
+
+def cartesian_to_joint(ep: Episode, o: StepObs, points, grippers, counts,
+                       target_quat=None, rot_step=None) -> np.ndarray:
     """Convert end-effector positions into joint-space actions through IK.
 
     This implements the orientation term of the field: corrections turn the gripper back toward the
@@ -201,19 +209,17 @@ def cartesian_to_joint(ep: Episode, o: StepObs, points, grippers, counts, quats=
         points: End-effector positions, world frame, metres.
         grippers: Gripper command per point (+1 open, -1 closed).
         counts: Counter updated in place.
-        quats: Optional hand orientation per point (wxyz, base frame), e.g. a field stroke that turns the hand
-            (RouteStick Plus); None keeps the orientation term above.
 
     Returns:
         Array of shape (len(points), 8): 7 joint angles and the gripper command per action.
     """
     q_now = ep.kin.fk_pose(o.q)[1]
+    tgt = ep.home_quat if target_quat is None else np.asarray(target_quat, dtype=float)
+    rstep = ROT_STEP if rot_step is None else float(rot_step)
+    restore = ep.restore_orientation or (target_quat is not None)
     seed, out = o.q, []
     for k, (p, g) in enumerate(zip(points, grippers), start=1):
-        if quats is not None and quats[k - 1] is not None:
-            quat = np.asarray(quats[k - 1], dtype=float)
-        else:
-            quat = slerp_limited(q_now, ep.home_quat, k * ROT_STEP) if ep.restore_orientation else q_now
+        quat = slerp_limited(q_now, tgt, k * rstep) if restore else q_now
         sol = ep.kin.ik(p, quat, seed)
         if sol is None:
             counts["ik_fail"] += 1
@@ -225,8 +231,10 @@ def cartesian_to_joint(ep: Episode, o: StepObs, points, grippers, counts, quats=
 
 # COMPASS (adaptive W_k) by default; COMPASS_FIELD_CONTACT=0 selects COMPASS (fixed W_k).
 FIELD_CONTACT = os.environ.get("COMPASS_FIELD_CONTACT", "1") != "0"
-CONTACT_PRIMITIVES = ("closes the gripper", "push the button")   # primitives in which the field makes contact itself
-WAYPOINT_NO_HANDOVER = ("retreat", "done")   # after the final release (VideoPlaceButton, MoveCube, VideoPlaceOrder)
+# Substrings of forced-primitive names in which the field makes contact itself (closing the gripper, a pressing or
+# pushing contact). A task field names such primitives so that one of these substrings appears, or appends its own.
+CONTACT_PRIMITIVES = ["closes the gripper", "contact"]
+WAYPOINT_NO_HANDOVER = ("retreat", "done")   # stage names after the final release (no hand-over pose)
 
 
 def stage_geometry(stage) -> dict:
@@ -266,7 +274,17 @@ def run_episode(ep: Episode, task, mode: str = "field", max_steps: int = 1300, l
         2 field primitive).
     """
     client = ep.client
-    resp = client.reset()
+    for attempt in range(3):
+        try:
+            resp = client.reset()
+            break
+        except Exception as exc:     # noqa: BLE001 - a dropped policy connection before the first step
+            if attempt == 2 or getattr(ep, "reconnect", None) is None:
+                raise
+            if log:
+                log(f"policy reset failed ({exc!r}); reconnecting")
+            time.sleep(5)
+            client = ep.client = ep.reconnect()
     while not resp.get("reset_finished", False):
         time.sleep(0.1)
     plan = collections.deque()
@@ -304,7 +322,7 @@ def run_episode(ep: Episode, task, mode: str = "field", max_steps: int = 1300, l
                               "reason": "field primitive: " + forced["name"], "start": o.p.round(4).tolist(),
                               "geom": geom_id(task.stage()),
                               "corr": np.round(np.asarray(forced["points"], dtype=float), 3).tolist()})
-            plan.extend(cartesian_to_joint(ep, o, forced["points"], forced["grippers"], counts, quats=forced.get("quats")))
+            plan.extend(cartesian_to_joint(ep, o, forced["points"], forced["grippers"], counts))
             plan_src = 2
         if not plan and staged and hasattr(task, "before_query"):
             new = task.before_query(o)
@@ -346,17 +364,24 @@ def run_episode(ep: Episode, task, mode: str = "field", max_steps: int = 1300, l
             pos = np.array([ep.kin.fk(a[:7]) for a in chunk])
             if mode == "field":
                 dec = chunk_decision(stage, o.p, pos)
+                if dec["accept"] and stage.quat is not None and stage.quat_tol > 0:
+                    q_end = ep.kin.fk_pose(chunk[-1][:7])[1]
+                    q_err = quat_angle(q_end, stage.quat)
+                    if q_err > stage.quat_tol:
+                        dec.update(accept=False, reason="orientation error", quat_err=round(q_err, 4))
                 dec.update(step=ep.steps, stage=stage.name, chunk_end=pos[-1].round(4).tolist(),
                            start=o.p.round(4).tolist(), geom=geom_id(stage), chunk=np.round(pos, 3).tolist())
                 if dec["accept"]:
                     counts["accepted_in_workspace" if dec["inside_workspace"] else "accepted_outside"] += 1
                 else:
                     counts["rejected"] += 1
-                    path, cinfo = correction_path(stage, o.p, EXEC_HORIZON)
+                    step_sz = 0.012 if stage.max_step is None else float(stage.max_step)
+                    path, cinfo = correction_path(stage, o.p, EXEC_HORIZON, max_step=step_sz)
                     dec["correction"] = cinfo
                     dec["corr"] = np.round(path, 3).tolist()
                     grip = stage.gripper if stage.gripper is not None else o.cmd_gripper
-                    chunk = cartesian_to_joint(ep, o, path, [grip] * len(path), counts)
+                    chunk = cartesian_to_joint(ep, o, path, [grip] * len(path), counts,
+                                               target_quat=stage.quat, rot_step=stage.rot_step)
                     plan_src = 1
                 decisions.append(dec)
                 if hasattr(task, "on_decision"):
@@ -370,10 +395,6 @@ def run_episode(ep: Episode, task, mode: str = "field", max_steps: int = 1300, l
                 counts["would_reject"] += 0 if dec["accept"] else 1
             else:
                 decisions.append({"step": ep.steps, "start": o.p.round(4).tolist(), "chunk": np.round(pos, 3).tolist()})
-            if mode == "field" and hasattr(task, "transform_chunk"):
-                # Frame term of the field (BinFill Plus moving board): the task may carry the executed chunk along
-                # with a moving frame; tasks without the hook are unchanged.
-                chunk = task.transform_chunk(ep, o, chunk)
             plan.extend(chunk)
         action = plan.popleft()
         if mode == "field" and hasattr(task, "gripper"):

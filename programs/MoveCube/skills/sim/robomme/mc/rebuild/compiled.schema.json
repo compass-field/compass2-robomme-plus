@@ -1,0 +1,12 @@
+{
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["cube_region", "target_region", "tool_region", "confident", "notes"],
+  "properties": {
+    "cube_region": {"type": "integer"},
+    "target_region": {"type": "integer"},
+    "tool_region": {"type": "integer"},
+    "confident": {"type": "boolean"},
+    "notes": {"type": "string"}
+  }
+}

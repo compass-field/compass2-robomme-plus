@@ -1,4 +1,13 @@
-{"type": "object", "additionalProperties": false,
- "required": ["button", "cube", "target", "visit", "notes"],
- "properties": {"button": {"type": "integer"}, "cube": {"type": "integer"}, "target": {"type": "integer"},
-  "visit": {"type": "integer"}, "notes": {"type": "string"}}}
+{
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["target_visit_n", "button_region", "target_region", "cube_region", "confident", "notes"],
+  "properties": {
+    "target_visit_n": {"type": "integer", "description": "Which visit/pass number the instruction asks to stop the cube on (e.g. 5 for fifth time, 9 for ninth time)"},
+    "button_region": {"type": "integer", "description": "Region id of the button to press (0 if unknown)"},
+    "target_region": {"type": "integer", "description": "Region id of the flat circular target on the table (0 if unknown)"},
+    "cube_region": {"type": "integer", "description": "Region id of the cube to stop (0 if unknown)"},
+    "confident": {"type": "boolean"},
+    "notes": {"type": "string", "description": "One short sentence explaining the decisive visual evidence"}
+  }
+}

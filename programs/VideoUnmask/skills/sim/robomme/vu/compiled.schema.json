@@ -1,0 +1,25 @@
+{
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "target_ids",
+    "confident",
+    "notes"
+  ],
+  "properties": {
+    "target_ids": {
+      "type": "array",
+      "items": {
+        "type": "integer"
+      },
+      "description": "Ordered list of candidate container IDs to pick up in sequence"
+    },
+    "confident": {
+      "type": "boolean"
+    },
+    "notes": {
+      "type": "string",
+      "description": "one short sentence: decisive evidence"
+    }
+  }
+}

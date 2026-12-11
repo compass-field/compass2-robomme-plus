@@ -1,7 +1,7 @@
-# COMPASS2 on RoboMME-Plus: frozen task programs
+# COMPASS2 (Clean Meta-Skill Run, `clean-r10-v1`) on RoboMME-Plus: frozen task programs
 
 This repository packages the COMPASS2 method as evaluated on RoboMME-Plus
-(`Hybrid` setting, 10 rollouts per task): one framework entry point that maps a Plus
+(`Hybrid` setting, 10 rollouts per task, independent from-scratch clean run `compass2-clean-r10` using the task-agnostic meta skill): one framework entry point that maps a Plus
 task name to the frozen program of that task, and the 16 frozen programs themselves.
 
 ## Layout
@@ -29,22 +29,22 @@ paths of the frozen code are relative to that tree.
 
 | Task | Tag | Commit | Entry point (in `programs/<Task>/sim/robomme/`) |
 | --- | --- | --- | --- |
-| BinFill | bf-plus-v2 | 2b712e27d7 | plus_run_bf.py |
-| ButtonUnmask | bu-plus-final | 9c1f334c09 | plus_run_bu.py |
-| ButtonUnmaskSwap | bus-plus-final | 79e38d1109 | plus_run_bus.py |
-| InsertPeg | ip-plus-v2 | bcc0e1d292 | plus_run_ip.py |
-| MoveCube | mc-plus-final | c8756cc68f | plus_run_mc.py |
-| PatternLock | pl-plus-final | 4fe832d7c6 | plus_run_pl.py |
-| PickHighlight | ph-plus-final | 3350b5464d | plus_run_ph.py |
-| PickXtimes | px-plus-final | 08e17c8441 | plus_run_px.py |
-| RouteStick | rs-plus-final | 7a6fd582b3 | plus_run_rs.py |
-| StopCube | sc-plus-final | 921b36a8c6 | plus_run_sc.py |
-| SwingXtimes | sx-plus-final | d1b12c8855 | plus_run_sx.py |
-| VideoPlaceButton | vpb-plus-v3 | e736e8bd23 | plus_run.py |
-| VideoPlaceOrder | vpo-plus-final | 428ef6aced | plus_run_vpo.py |
-| VideoRepick | vr-plus-v3 | 9d5fe00504 | plus_run_vr.py |
-| VideoUnmask | vu-plus-v3 | 6179d030de | plus_run_vu.py |
-| VideoUnmaskSwap | vus-plus-v3 | 9ff9cba375 | plus_run_vus.py |
+| BinFill | bf-c3-final | 3a1762db73 | `plus_run.py --task BinFill` |
+| ButtonUnmask | bu-c3-final | 58071ccb68 | `plus_run.py --task ButtonUnmask` |
+| ButtonUnmaskSwap | bus-c3-final | 26de55f8f4 | `plus_run.py --task ButtonUnmaskSwap` |
+| InsertPeg | ip-c3-final | 5add3d9060 | `plus_run.py --task InsertPeg` |
+| MoveCube | mc-c3-final | 513a687467 | `plus_run.py --task MoveCube` |
+| PatternLock | pl-c3-final | d31b2a0e14 | `plus_run.py --task PatternLock` |
+| PickHighlight | ph-c3-final | 0b8e32b988 | `plus_run.py --task PickHighlight` |
+| PickXtimes | px-c3-final | 545c789237 | `plus_run.py --task PickXtimes` |
+| RouteStick | rs-c3-final | 4fa00a5d59 | `plus_run.py --task RouteStick` |
+| StopCube | sc-c3-final | 1e60a4ce1c | `plus_run.py --task StopCube` |
+| SwingXtimes | sx-c3-final | 1f76bb0ae4 | `plus_run.py --task SwingXtimes` |
+| VideoPlaceButton | vpb-c3-final | e10fd66982 | `plus_run.py --task VideoPlaceButton` |
+| VideoPlaceOrder | vpo-c3-final | 14d10e893f | `plus_run.py --task VideoPlaceOrder` |
+| VideoRepick | vr-c3-final | 39947d1b0b | `plus_run.py --task VideoRepick` |
+| VideoUnmask | vu-c3-final | aa64a90fbe | `plus_run.py --task VideoUnmask` |
+| VideoUnmaskSwap | vus-c3-final | 07455d1590 | `plus_run.py --task VideoUnmaskSwap` |
 
 ## Verify
 

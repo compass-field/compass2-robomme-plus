@@ -1,0 +1,11 @@
+{
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["grid_shifted", "target_region", "confident", "notes"],
+  "properties": {
+    "grid_shifted": {"type": "boolean"},
+    "target_region": {"type": "integer", "description": "Region id of the current target dot if visible, else -1"},
+    "confident": {"type": "boolean"},
+    "notes": {"type": "string", "description": "One short sentence"}
+  }
+}

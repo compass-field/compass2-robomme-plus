@@ -18,8 +18,8 @@ E_FRONT = np.array([[0, 1, 0, 0], [0.8944272, 0, -0.44721365, -0.08944264], [-0.
 Q_HOME = np.array([0, 0.3447, 0, -1.9488, 0, 2.2935, 0.7854])
 
 
-def synth(n_cubes=3, grey=False, seed=0):
-    """Synthetic front view: table plane z=0 plus cubes, rendered by ray casting the camera model."""
+def synth(n_boxes=3, grey=False, seed=0):
+    """Synthetic front view: table plane z=0 plus box-shaped objects, rendered by ray casting the camera model."""
     rng = np.random.default_rng(seed)
     K = pg.K_DEFAULT
     R, t = E_FRONT[:, :3], E_FRONT[:, 3]
@@ -31,10 +31,10 @@ def synth(n_cubes=3, grey=False, seed=0):
     depth = np.where(s > 0, s, 0.0)
     rgb = np.zeros((256, 256, 3), np.uint8)
     rgb[:] = (150, 150, 150) if grey else (180, 110, 60)
-    cubes = []
-    for k in range(n_cubes):
+    boxes = []
+    for k in range(n_boxes):
         cx, cy, hs = -0.1 + 0.08 * k, rng.uniform(-0.1, 0.1), 0.02
-        cubes.append((cx, cy))
+        boxes.append((cx, cy))
         lo, hi = np.array([cx - hs, cy - hs, 0.0]), np.array([cx + hs, cy + hs, 2 * hs])
         with np.errstate(divide="ignore", invalid="ignore"):
             t1, t2 = (lo - C) / d, (hi - C) / d
@@ -44,7 +44,7 @@ def synth(n_cubes=3, grey=False, seed=0):
         depth = np.where(m, tn, depth)
         rgb[m] = (140, 140, 140) if grey else (200, 30, 30)
     depth_mm = (depth * 1000).astype(np.int16)[..., None]
-    return pg.Frame(rgb=rgb, depth=depth_mm, extrinsic=E_FRONT, q=Q_HOME, eef=np.array([0, 0, 0.2, 0, 0, 0])), cubes
+    return pg.Frame(rgb=rgb, depth=depth_mm, extrinsic=E_FRONT, q=Q_HOME, eef=np.array([0, 0, 0.2, 0, 0, 0])), boxes
 
 
 def test_geo_odd_inputs():
@@ -66,7 +66,7 @@ def test_geo_odd_inputs():
 
 def test_geo_synthetic_counts():
     for grey in (False, True):
-        fr, cubes = synth(3, grey=grey)
+        fr, boxes = synth(3, grey=grey)
         s = pg.detect(fr)
         assert len(s.objects) == 3, (grey, s.summary())
         if grey:
@@ -147,7 +147,7 @@ def test_retry_and_ladder():
     assert d.route == "model" and d.value == [4]
     d = lad.decide("w", needs_memory=True, evidence=(2, True))
     assert d.route == "evidence" and d.value == 2
-    st, k = pr.verify_target(None, 1, [], None, "the red cube")
+    st, k = pr.verify_target(None, 1, [], None, "the red object")
     assert st == "unknown"
 
 

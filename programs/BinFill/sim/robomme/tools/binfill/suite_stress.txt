@@ -1,0 +1,26 @@
+# BinFill M5 stress & injection suite (24 episodes, original RoboMME + Plus-pattern injections)
+# Format: name episode variant spec-json|none
+conv_med_ep0 0 plus {"conveyor_vy": 0.0025, "paint_belt": true}
+conv_med_ep5 5 plus {"conveyor_vy": 0.0025, "paint_belt": true}
+conv_hard_ep1 1 plus {"conveyor_vy": 0.0033, "paint_belt": true}
+conv_hard_ep4 4 plus {"conveyor_vy": 0.0033, "paint_belt": true}
+conv_rev_ep0 0 plus {"conveyor_vy": -0.0033, "paint_belt": true}
+conv_fast_ep1 1 plus {"conveyor_vy": 0.0045, "paint_belt": true}
+conv_diag_ep5 5 plus {"conveyor_vx": 0.0010, "conveyor_vy": 0.0028, "paint_belt": true}
+conv_multi_ep3 3 plus {"conveyor_vy": 0.0025, "paint_belt": true}
+light_dim_ep2 2 plus {"light": "dim"}
+light_vdim_ep0 0 plus {"light": "very_dim"}
+light_warm_ep5 5 plus {"light": "tint_warm"}
+light_blue_ep2 2 plus {"light": "tint_blue"}
+light_lowc_ep4 4 plus {"light": "low_contrast"}
+late_120_ep0 0 plus {"late_spawn": true, "spawn_step": 120}
+late_200_ep5 5 plus {"late_spawn": true, "spawn_step": 200}
+shift_t0_ep0 0 plus {"shift_bin": true, "shift_step": 0}
+shift_mid_ep0 0 plus {"shift_bin": true, "shift_step": 60}
+shift_mid_ep5 5 plus {"shift_bin": true, "shift_step": 80}
+occ_40_65_ep0 0 plus {"occlude": [40, 65]}
+occ_80_110_ep5 5 plus {"occlude": [80, 110]}
+swap_wrong_ep3 3 plus {"swap_wrong": true}
+swap_wrong_ep6 6 plus {"swap_wrong": true}
+combo_conv_dim_ep0 0 plus {"conveyor_vy": 0.0028, "paint_belt": true, "light": "dim"}
+combo_conv_warm_ep1 1 plus {"conveyor_vy": 0.0030, "paint_belt": true, "light": "tint_warm"}

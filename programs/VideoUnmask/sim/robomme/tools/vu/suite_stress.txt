@@ -1,0 +1,26 @@
+# VideoUnmask M5 injection & appearance stress suite (original RoboMME + injector)
+# format: name episode variant spec-json|none
+clean_ep0 0 plus none
+clean_ep1 1 plus none
+clean_ep2 2 plus none
+clean_ep7 7 plus none
+clean_ep15 15 plus none
+clean_ep43 43 plus none
+rings_ep0 0 plus {"mode":"light_rings"}
+rings_ep1 1 plus {"mode":"light_rings"}
+rings_ep7 7 plus {"mode":"light_rings"}
+dim_ep0 0 plus {"mode":"dim"}
+dim_ep1 1 plus {"mode":"dim"}
+tint_warm_ep0 0 plus {"mode":"tint_warm"}
+tint_blue_ep1 1 plus {"mode":"tint_blue"}
+grey_bins_ep0 0 plus {"mode":"grey_bins"}
+grey_bins_ep7 7 plus {"mode":"grey_bins"}
+depth_noise_ep1 1 plus {"mode":"depth_noise","seed":1}
+depth_noise_ep7 7 plus {"mode":"depth_noise","seed":2}
+occlude_ep0 0 plus {"mode":"occlude_front"}
+occlude_ep1 1 plus {"mode":"occlude_front"}
+occlude_ep7 7 plus {"mode":"occlude_front"}
+nudge_near_ep0 0 plus {"mode":"nudge_near","at_step":12}
+nudge_far_ep0 0 plus {"mode":"nudge_far","at_step":12}
+nudge_two_ep0 0 plus {"mode":"nudge_two","at_step":12}
+ambig_col_ep0 0 plus {"mode":"ambig_colour"}

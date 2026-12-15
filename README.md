@@ -10,6 +10,7 @@ task name to the frozen program of that task, and the 16 frozen programs themsel
 | --- | --- |
 | `compass2_plus/` | Framework: task registry (`tasks.py`), dispatcher (`dispatch.py`), evaluation driver (`eval_plus.py`), study freezing (`freeze_study.py`), one-episode simulator server (`sim_server.py`), LLM broker shim (`llm_shim.py`), git tree hashing (`treehash.py`) |
 | `programs/<Task>/` | The complete tree of the task's frozen COMPASS2 tag, byte-exact (16 directories) |
+| `meta/` | Task-agnostic development kit: portable meta skill (`meta/SKILL.md`), per-task brief template (`meta/brief_template.md`), clean base framework (`meta/base_code/`, `compass2-base-v2`), and quickstart (`meta/README.md`) |
 | `harness/plus_sim_client/` | `plus_sim.py`, `wire.py`: the PlusSim socket client loaded via `PLUS_SIM_TOOLS` |
 | `MANIFEST.json` | Per task: tag, commit, git tree id, entry point; variants of the shared COMPASS2 core files |
 | `tools/verify_programs.py` | Checks every program against its frozen tag |
@@ -149,6 +150,12 @@ compass2_plus.dispatch --help` and the module docstring list every variable and 
 default (pi0.5 server port 8001, compile-LLM broker `http://127.0.0.1:8770`, model
 `gpt-6.1-sol`, 150 s timeout, 3 retries). Use the interpreter of the RoboMME
 evaluation environment (Python 3.11 with ManiSkill, numpy, the openpi client).
+
+## Develop from scratch with the meta skill
+
+To reproduce or run the open agentic development phase on any RoboMME-Plus task starting from the task-agnostic meta
+skill (`compass2-meta-v3`) and empty base framework (`compass2-base-v2`), see [meta/README.md](meta/README.md) and
+[meta/SKILL.md](meta/SKILL.md).
 
 ## License
 

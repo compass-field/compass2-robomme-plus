@@ -188,40 +188,30 @@ def slerp_limited(q0, q1, max_angle):
     return out / np.linalg.norm(out)
 
 
-def cartesian_to_joint(ep: Episode, o: StepObs, points, grippers, counts, target_quats=None) -> np.ndarray:
+def cartesian_to_joint(ep: Episode, o: StepObs, points, grippers, counts,
+                       target_quat=None, quats=None, rot_step: float = ROT_STEP) -> np.ndarray:
     """Convert end-effector positions into joint-space actions through IK.
 
-    This implements the orientation term of the field: corrections turn the gripper toward `target_quats`
-    if provided, else toward the top-down home orientation (`ep.home_quat` when `ep.restore_orientation`),
-    by at most ROT_STEP per action. When IK has no solution, the previous joint solution is repeated and
-    counted as `ik_fail`.
-
-    Args:
-        ep: The running episode (kinematics and home orientation).
-        o: The current observation.
-        points: End-effector positions, world frame, metres.
-        grippers: Gripper command per point (+1 open, -1 closed).
-        counts: Counter updated in place.
-        target_quats: Optional sequence of target quaternions (w, x, y, z), one per point.
-
-    Returns:
-        Array of shape (len(points), 8): 7 joint angles and the gripper command per action.
+    This implements the orientation term of the field: corrections turn the gripper toward the
+    stage orientation (`target_quat`, per-point `quats`, or `ep.home_quat` when restoring orientation)
+    by at most `rot_step` per action. When IK has no solution, the previous joint solution is repeated
+    and counted as `ik_fail`.
     """
-    prev_q = ep.kin.fk_pose(o.q)[1]
+    q_now = ep.kin.fk_pose(o.q)[1]
+    step_ang = float(rot_step) if rot_step and rot_step > 0 else ROT_STEP
+    goal_q = np.asarray(target_quat, dtype=float) if target_quat is not None else ep.home_quat
     seed, out = o.q, []
     for k, (p, g) in enumerate(zip(points, grippers), start=1):
-        tq = None if target_quats is None else target_quats[k - 1]
-        if tq is not None:
-            quat = slerp_limited(prev_q, tq, ROT_STEP)
-        elif ep.restore_orientation:
-            quat = slerp_limited(prev_q, ep.home_quat, ROT_STEP)
+        if quats is not None:
+            quat = np.asarray(quats[k - 1], dtype=float)
+        elif target_quat is not None or ep.restore_orientation:
+            quat = slerp_limited(q_now, goal_q, k * step_ang)
         else:
-            quat = prev_q
+            quat = q_now
         sol = ep.kin.ik(p, quat, seed)
         if sol is None:
             counts["ik_fail"] += 1
             sol = seed
-        prev_q = quat
         seed = sol
         out.append(np.concatenate([sol, [g]]))
     return np.array(out)
@@ -320,7 +310,9 @@ def run_episode(ep: Episode, task, mode: str = "field", max_steps: int = 1300, l
                               "reason": "field primitive: " + forced["name"], "start": o.p.round(4).tolist(),
                               "geom": geom_id(task.stage()),
                               "corr": np.round(np.asarray(forced["points"], dtype=float), 3).tolist()})
-            plan.extend(cartesian_to_joint(ep, o, forced["points"], forced["grippers"], counts, target_quats=forced.get("quats")))
+            plan.extend(cartesian_to_joint(ep, o, forced["points"], forced["grippers"], counts,
+                                           target_quat=forced.get("quat"), quats=forced.get("quats"),
+                                           rot_step=forced.get("rot_step", ROT_STEP)))
             plan_src = 2
         if not plan and staged and hasattr(task, "before_query"):
             new = task.before_query(o)
@@ -350,8 +342,7 @@ def run_episode(ep: Episode, task, mode: str = "field", max_steps: int = 1300, l
                                       "reason": "field primitive: waypoint to the stage goal", "start": o.p.round(4).tolist(),
                                       "geom": geom_id(stage), "corr": np.round(np.asarray(pts), 3).tolist()})
                     grip = stage.gripper if stage.gripper is not None else o.cmd_gripper
-                    tq = None if getattr(stage, "target_quat", None) is None else [stage.target_quat] * len(pts)
-                    plan.extend(cartesian_to_joint(ep, o, pts, [grip] * len(pts), counts, target_quats=tq))
+                    plan.extend(cartesian_to_joint(ep, o, pts, [grip] * len(pts), counts))
                     plan_src = 2
         if not plan:
             stage = task.stage() if staged else None
@@ -373,8 +364,9 @@ def run_episode(ep: Episode, task, mode: str = "field", max_steps: int = 1300, l
                     dec["correction"] = cinfo
                     dec["corr"] = np.round(path, 3).tolist()
                     grip = stage.gripper if stage.gripper is not None else o.cmd_gripper
-                    tq = None if getattr(stage, "target_quat", None) is None else [stage.target_quat] * len(path)
-                    chunk = cartesian_to_joint(ep, o, path, [grip] * len(path), counts, target_quats=tq)
+                    chunk = cartesian_to_joint(ep, o, path, [grip] * len(path), counts,
+                                               target_quat=getattr(stage, "quat", None),
+                                               rot_step=getattr(stage, "rot_step", 0.0) or ROT_STEP)
                     plan_src = 1
                 decisions.append(dec)
                 if hasattr(task, "on_decision"):

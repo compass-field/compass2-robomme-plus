@@ -38,17 +38,17 @@ Do not edit the framework files for one task. If the framework lacks something g
 ## Running
 
 ```sh
-cd <dev dir>[LOCAL_PATH]
+cd <dev dir>/code/sim/robomme
 PY=<EVAL_PYTHON>
 export ROBOMME_POLICY_REPO=<ROBOMME_POLICY_REPO> COMPASS_LLM_BROKER=http://127.0.0.1:8770 COMPILE_MODEL=gpt-6.1-sol
 $PY tests/test_premises.py && $PY tests/test_field.py && $PY tests/test_shared_plus.py      # unit tests
-$PY tools/fake_plus/fake_plus_sim.py 0 <DEV_RUNS_DIR> 1300 --task <Task>   # original RoboMME, free
+$PY tools/fake_plus/fake_plus_sim.py 0 <DEV_RUNS_DIR>/<dir>/fake/ep0 1300 --task <Task>   # original RoboMME, free
 bash tools/fake_plus/run_suite.sh <Task> <suite.txt> <out dir> 1300                         # an injection suite, free
-bash <dev dir>[LOCAL_PATH] <seed> <run name> "<purpose>"                             # ONE COUNTED Plus start
+bash <dev dir>/work/plus_start.sh <seed> <run name> "<purpose>"                             # ONE COUNTED Plus start
 ```
 
 Pool regressions (original RoboMME, CloudML 5090 pool, committed code only), from the machine that has ai-ssh:
-`[LOCAL_PATH] --repo <dev dir>/code --rev <commit> --task <Task> --episodes 0-49 --max-steps 1300`
+`~/main/compass-harness/robomme_pool/regress.sh --repo <dev dir>/code --rev <commit> --task <Task> --episodes 0-49 --max-steps 1300`
 (add `--suite <file>` for injection suites). The pool runs `sim/robomme/tools/fake_plus/fake_plus_sim.py <ep> <out>
 <max steps> --task <Task> [--inject <json>] [--video]` and reads its `RESULT` line; keep that interface.
 

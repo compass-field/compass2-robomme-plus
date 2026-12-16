@@ -1,4 +1,5 @@
-A premise broke during BinFill execution (a fixture moved or perception became uncertain).
-Images: (1) current front view, (2) numbered candidates, (3) contact sheet of recent frames.
-Identify the current `bin_region` (open box with square hole) and `button_region` (square base with round cap).
-The answer may name a NEW region id. Set `"confident": false` if uncertain.
+A scene premise changed or color/fixture evidence became ambiguous while running BinFill.
+
+Images: (1) current front camera view (`front.png`), (2) numbered candidate regions (`overlay.png`), and any wrist close-up or recent frame contact sheet.
+
+Re-identify the relevant region ID(s) (open-top bin, stop button, or target-color cubes) from the current frames. A newly spawned or newly entered conveyor cube may have a new region ID. Trust the current images over earlier hints; if the frames do not settle the answer, set `"confident": false`.

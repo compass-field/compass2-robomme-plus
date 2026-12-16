@@ -1,13 +1,55 @@
 {
   "type": "object",
   "additionalProperties": false,
-  "required": ["target_visit_n", "button_region", "target_region", "cube_region", "confident", "notes"],
+  "required": [
+    "visit_count",
+    "button_id",
+    "target_id",
+    "cube_id",
+    "distractor_ids",
+    "cube_color_hint",
+    "special_rule",
+    "confident",
+    "notes"
+  ],
   "properties": {
-    "target_visit_n": {"type": "integer", "description": "Which visit/pass number the instruction asks to stop the cube on (e.g. 5 for fifth time, 9 for ninth time)"},
-    "button_region": {"type": "integer", "description": "Region id of the button to press (0 if unknown)"},
-    "target_region": {"type": "integer", "description": "Region id of the flat circular target on the table (0 if unknown)"},
-    "cube_region": {"type": "integer", "description": "Region id of the cube to stop (0 if unknown)"},
-    "confident": {"type": "boolean"},
-    "notes": {"type": "string", "description": "One short sentence explaining the decisive visual evidence"}
+    "visit_count": {
+      "type": "integer",
+      "minimum": 1,
+      "description": "Which visit/pass of the cube onto the target should be stopped (e.g., fifth -> 5, ninth -> 9)."
+    },
+    "button_id": {
+      "type": "integer",
+      "description": "Candidate ID of the pressable button on the table."
+    },
+    "target_id": {
+      "type": "integer",
+      "description": "Candidate ID of the flat target marker/ring on the table where the cube must be stopped."
+    },
+    "cube_id": {
+      "type": "integer",
+      "description": "Candidate ID of the cube to stop on the target."
+    },
+    "distractor_ids": {
+      "type": "array",
+      "items": {"type": "integer"},
+      "description": "Candidate IDs of any other objects/distractors/occluders, or empty list if none."
+    },
+    "cube_color_hint": {
+      "type": ["string", "null"],
+      "description": "Color of the target cube if specified by the instruction or clearly seen, else null."
+    },
+    "special_rule": {
+      "type": ["string", "null"],
+      "description": "Any special condition in the instruction beyond stopping on the N-th visit, or null."
+    },
+    "confident": {
+      "type": "boolean",
+      "description": "True only if the instruction and images clearly settle visit_count, button_id, target_id, and cube_id."
+    },
+    "notes": {
+      "type": "string",
+      "description": "Concise visual and textual justification."
+    }
   }
 }

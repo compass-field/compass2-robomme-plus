@@ -1,6 +1,6 @@
 #!/bin/bash
 # run_suite.sh <Task> <suite file> <out dir> [max steps]
-# Run an injection / stress suite on ORIGINAL RoboMME on this machine, one episode at a time (<DEV_HOST> has one GPU
+# Run an injection / stress suite on ORIGINAL RoboMME on this machine, one episode at a time (mibot has one GPU
 # shared with other agents: run at most one simulator yourself). Suite lines: `name episode variant spec-json|none`
 # (the pool format; `variant` is passed as COMPASS_VARIANT). Appends `<name> RESULT ...` lines to <out>/results.txt
 # and skips names already there. For 50-episode regressions use the CloudML pool (regress.sh) instead.

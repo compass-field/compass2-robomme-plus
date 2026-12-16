@@ -5,7 +5,8 @@ task-agnostic; it looks a task up here by its official RoboMME task name. A task
 line to `_REGISTERED` below that imports its spec module (see tasks/template.py for a complete, documented
 example), e.g.
 
-    _REGISTERED = ["tasks.mytask_plus"]          # module defines SPEC = TaskSpec(...)
+    _REGISTERED = [
+    "tasks.binfill_plus","tasks.mytask_plus"]          # module defines SPEC = TaskSpec(...)
 
 Nothing else in the framework is edited for a task. Keep task code in its own files:
   sim/robomme/tasks/<task>_plus.py          the field + SPEC (and its premises, evidence and trackers)

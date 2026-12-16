@@ -1,36 +1,36 @@
-"""Compass2 fine skill for RoboMME-Plus VideoPlaceOrder.
+"""COMPASS2-High fine skill for RoboMME-Plus VideoPlaceOrder.
 
-Architecture (following compass2-meta-v3):
-  1. Geometry-first perception (tasks/plus_geo.py): detects flat circular targets (top ~5-12 mm, area ~30-75 cm^2),
-     cubes (top ~25-60 mm, area ~8-34 cm^2), and static button distractor (top ~18-50 mm, area >= 36 cm^2) from
-     depth, masking the robot via Panda FK capsules. Color is used only as an attribute with white-balance & relative
-     chromaticity scoring.
-  2. Occlusion-aware slot-anchored video target tracker: tracks all N identical targets continuously across the
-     conditioning video (up to 512 uniformly sampled frames) through single and simultaneous multi-pair swaps,
-     distinguishing arm/cube occlusion from truly vacated slots via front-camera depth ray checks, using velocity-gated
-     anchoring so targets passing over empty slots mid-flight keep their momentum, and adapting slots if a target
-     settles at a new resting spot.
-  3. Cube placement sequence extraction: extracts low-z grasp/release events from video EEF + gripper feedback,
-     tracks which cube is held (filtering out distractor cube sequences and return-to-table releases), and binds
-     each target placement to its tracked target identity.
-  4. Evidence self-checks (tasks/evidence_check.py) + uncertainty-triggered look-and-answer calls
-     (tasks/answer_sheet.py) + fallback ladder (tasks/plus_retry.py): 0 model calls on clean unambiguous scenes;
-     calls AnswerSheet (timeout=95s, 1 attempt, capped at max_model_calls) when cube color binding is ambiguous,
-     ordinal is out of range, tracker bijection fails, or target identity is uncertain.
-  5. Runtime premises (tasks/premises.py): TargetStillThere (live occlusion-aware target tracking across execution
-     premise windows -> 0 model calls if resolved mechanically, else 1 model rebuild) and CubeStillThere (re-localizes
-     target cube if nudged/moved before pick), plus dropped-cube recovery.
-  6. Potential-field control (field.py): fresh non-shared Bump lists per stage, policy-controlled grasp inside W_k
-     with hover-bound pre-grasp descent and retry with approach switching, verified lift, protected carry with
-     gripper safety guard, policy-preferred placement with timeout fallback, 10-step open release dwell, and
-     straight-up retreat to satisfy Plus's "release and retreat upward after placement" requirement.
+Architecture:
+  1. Geometry-first scene perception (plus_geo + table-plane-corrected vectorized FastDepthScene):
+     - Detects flat circular targets (depth height 0.3..1.85cm, area 22..85cm2), cubes (2.2..7.0cm,
+       7..35cm2), and distractor button(s) purely from 3D depth without assuming target color.
+     - Fuses front + wrist views with white-balanced + relative chromaticity cube color binding.
+  2. Target-focused conditioning-video swap & placement solver (<=512 frames, <4s):
+     - Tracks every cube across all (grasp, release) pairs (filtering out empty-fist button presses
+       via measured finger width) so distractor cube placement sequences never corrupt target order.
+     - Identifies (t_drop, s_drop) for the requested ordinal placement of the requested cube, then
+       tracks ONLY that target forward from t_drop to exec_t0 through post-drop swap windows that
+       touch its current slot — eliminating pre-drop noise and focusing VLM budget on relevant swaps.
+     - Slot-vacancy + two-lane (and straight-line fallback) trajectory permutation solver handling
+       pairwise swaps, simultaneous multi-pair swaps, 3-cycles, back-to-back swaps, and arm-occluded
+       swaps, with a continuous multi-frame blob tracker fallback if resting slots shift.
+  3. High-Effort Uncertainty Principle (AnswerSheet, effort="high", timeout=110s, max_calls=6):
+     - Proactive high-effort VLM verification on anomalous lighting (spotlights/tints/dim/bright),
+       close cube-color margins, front/wrist disagreement, >3 cubes, or any ambiguous/occluded/coarse
+       post-drop swap window touching the tracked target (dense local frame strip, mark_keys=False).
+  4. 6-stage field.py controller (pick -> lift_cube -> transport_place -> lower_place ->
+     release_dwell -> retreat_up) with policy-native pick prompt, fresh per-stage non-target Bumps,
+     policy-owned grasp closure inside W_0, genuine-stall hover guard, expert-matched release dwell
+     & upward retreat, plus live PremiseMonitor (TargetCubePresent, TargetSlotStationary) and
+     FailureCounter recovery.
 """
 from __future__ import annotations
 
+import itertools
+import json
 import os
 import re
 import time
-from dataclasses import dataclass, field as dc_field
 from pathlib import Path
 from typing import Optional
 
@@ -39,1552 +39,1649 @@ from scipy import ndimage
 from scipy.optimize import linear_sum_assignment
 
 from field import Bump, Stage, Workspace, correction_path
-from tasks import answer_sheet as asr
-from tasks import evidence_check as evc
 from tasks import plus_geo as pg
-from tasks import plus_retry as retry
-from tasks.premises import BROKEN, OK, UNKNOWN, Check, Premise, PremiseMonitor, Resolution
+from tasks import premises as pr
+from tasks.answer_sheet import AnswerSheet, gripper_events
+from tasks.plus_retry import FailureCounter
 from tasks.registry import TaskSpec
+
+EXEC_HORIZON = 5
 
 SPEC = TaskSpec(
     name="VideoPlaceOrder",
     build_plus="tasks.vpo_plus:build_plus",
-    skill="vpo",
-    injector="tools.vpo.inject:make",
-    opts={"max_model_calls": 4, "reserve_steps": 130},
+    robot="gripper",
+    skill="videoplaceorder",
+    injector="tools.vpo.inject:make_injector",
+    opts={
+        "use_vlm": True,
+        "vlm_effort": "high",
+        "vlm_max_calls": 6,
+        "vlm_max_seconds": 420,
+        "vlm_timeout": 110,
+    },
 )
 
-# ---------------------------------------------------------------------------------------------------------
-# Constants & instruction parsing
-# ---------------------------------------------------------------------------------------------------------
-ORDINALS = {
-    "first": 1, "1st": 1,
-    "second": 2, "2nd": 2,
-    "third": 3, "3rd": 3,
-    "fourth": 4, "4th": 4,
-    "fifth": 5, "5th": 5,
-    "sixth": 6, "6th": 6,
-    "seventh": 7, "7th": 7,
-    "eighth": 8, "8th": 8,
-    "ninth": 9, "9th": 9,
-    "tenth": 10, "10th": 10,
+# -----------------------------------------------------------------------------------------------
+# Instruction parsing
+# -----------------------------------------------------------------------------------------------
+_ORDINAL_MAP = {
+    "first": 1, "1st": 1, "one": 1, "initial": 1,
+    "second": 2, "2nd": 2, "two": 2,
+    "third": 3, "3rd": 3, "three": 3,
+    "fourth": 4, "4th": 4, "four": 4,
+    "fifth": 5, "5th": 5, "five": 5,
+    "sixth": 6, "6th": 6, "six": 6,
+    "seventh": 7, "7th": 7, "seven": 7,
+    "eighth": 8, "8th": 8, "eight": 8,
+    "ninth": 9, "9th": 9, "nine": 9,
+    "tenth": 10, "10th": 10, "ten": 10,
+    "eleventh": 11, "11th": 11,
+    "twelfth": 12, "12th": 12,
+    "last": -1, "final": -1,
+    "penultimate": -2, "second-to-last": -2, "second to last": -2, "second last": -2,
+    "third-to-last": -3, "third to last": -3, "third last": -3,
 }
 
-COLOR_WORDS = (
-    "red", "green", "blue", "yellow", "orange", "purple", "violet",
-    "magenta", "cyan", "pink", "white", "grey", "gray", "black", "brown",
-)
+_COLOR_SYNONYMS = {
+    "red": "red", "crimson": "red", "scarlet": "red", "maroon": "red",
+    "green": "green", "emerald": "green", "lime": "green",
+    "blue": "blue", "navy": "blue", "azure": "blue", "cobalt": "blue",
+    "yellow": "yellow", "gold": "yellow", "amber": "yellow",
+    "orange": "orange",
+    "purple": "purple", "violet": "purple", "magenta": "purple", "lavender": "purple",
+    "cyan": "cyan", "teal": "cyan", "turquoise": "cyan", "aqua": "cyan",
+    "pink": "pink", "rose": "pink",
+    "white": "white", "black": "black", "grey": "grey", "gray": "grey", "brown": "brown",
+}
+
+_COLOR_REFS = {
+    "red": np.array([1.0, 0.05, 0.05]),
+    "green": np.array([0.05, 1.0, 0.05]),
+    "blue": np.array([0.05, 0.05, 1.0]),
+    "yellow": np.array([0.95, 0.92, 0.08]),
+    "orange": np.array([0.95, 0.48, 0.05]),
+    "purple": np.array([0.65, 0.20, 0.85]),
+    "cyan": np.array([0.08, 0.88, 0.92]),
+    "pink": np.array([0.95, 0.45, 0.65]),
+    "white": np.array([0.92, 0.92, 0.92]),
+    "black": np.array([0.08, 0.08, 0.08]),
+    "grey": np.array([0.50, 0.50, 0.50]),
+    "brown": np.array([0.55, 0.30, 0.15]),
+}
 
 
-def parse_instruction(text: str) -> dict:
-    """Parse ordinal index (1-based or negative from end) and requested cube color from the instruction."""
-    s = (text or "").lower()
-    want_ord = None
-    ord_raw = None
-    if re.search(r"\b(second[- ]to[- ]last|penultimate)\b", s):
-        want_ord, ord_raw = -2, "second-to-last"
-    elif re.search(r"\b(last|final)\s+target\b", s):
-        want_ord, ord_raw = -1, "last"
-    else:
-        for word, idx in ORDINALS.items():
-            if re.search(rf"\b{re.escape(word)}\b", s):
-                want_ord, ord_raw = idx, word
-                break
-        if want_ord is None:
-            m = re.search(r"\btarget\s*#?\s*(\d+)\b", s)
-            if m:
-                want_ord, ord_raw = int(m.group(1)), m.group(0)
-
-    want_color = None
-    # Prefer color directly modifying cube / block / object
-    for c in COLOR_WORDS:
-        if re.search(rf"\b{c}\s+(cube|block|object|box)\b", s):
-            want_color = "grey" if c == "gray" else c
+def parse_instruction(instruction: str) -> tuple[Optional[str], Optional[int]]:
+    """Extract (cube_color, ordinal) from the task instruction. Positive ordinal is 1-based; negative is from end."""
+    s = (instruction or "").lower()
+    req_ord = None
+    for phrase in ("second-to-last", "second to last", "second last", "third-to-last", "third to last", "third last"):
+        if phrase in s:
+            req_ord = _ORDINAL_MAP[phrase]
             break
-    if want_color is None:
-        for c in COLOR_WORDS:
-            if re.search(rf"\b{c}\b", s):
-                want_color = "grey" if c == "gray" else c
+    if req_ord is None:
+        for tok in re.findall(r"[a-z0-9]+", s):
+            if tok in _ORDINAL_MAP:
+                req_ord = _ORDINAL_MAP[tok]
                 break
-    return {"ordinal": want_ord, "ord_raw": ord_raw, "color": want_color}
+    req_col = None
+    m = re.search(r"\b([a-z]+)\s+(?:cube|block|box|object)\b", s)
+    if m and m.group(1) in _COLOR_SYNONYMS:
+        req_col = _COLOR_SYNONYMS[m.group(1)]
+    if req_col is None:
+        for tok in re.findall(r"[a-z]+", s):
+            if tok in _COLOR_SYNONYMS:
+                req_col = _COLOR_SYNONYMS[tok]
+                break
+    return req_col, req_ord
 
 
-# ---------------------------------------------------------------------------------------------------------
-# Geometry-first scene parsing & lighting-robust color scoring
-# ---------------------------------------------------------------------------------------------------------
-def detect_scene_vpo(frame: pg.Frame, white_balance: bool = True, button_xy=None) -> dict:
-    """Two-pass geometry-first scene detection:
-    Pass 1 (h_min=0.003): detects flat circular targets (5-12 mm) and identifies the static button (top ~33 mm, area >=42 cm^2).
-    Pass 2 (h_min=0.022, expected_area=0.0020, button excluded): detects and cleanly splits adjacent/touching 4 cm cubes
-    even when 4-8 large targets would otherwise raise the frame's median area above two merged cubes.
-    """
-    sc_all = pg.detect(frame, h_min=0.003, min_area=0.0008, white_balance=white_balance)
-    targets = [o for o in sc_all.objects if o.top <= 0.018 and 0.0018 <= o.area <= 0.0110]
-    # Button: broad medium-height static fixture (top ~0.020-0.0375m, area >=0.0040m^2; never 4cm merged cubes with top>=0.0385)
-    buttons = []
-    if button_xy is not None:
-        b_near = [o for o in sc_all.objects if float(np.linalg.norm(np.asarray(o.xy) - np.asarray(button_xy))) < 0.045]
-        if b_near:
-            buttons = [b_near[0]]
-    if not buttons:
-        cand_btns = [o for o in sc_all.objects if 0.018 <= o.top <= 0.0375 and o.area >= 0.0040]
-        if not cand_btns:
-            cand_btns = [o for o in sc_all.objects if o.top >= 0.018 and o.area >= 0.0048]
-        if cand_btns:
-            # Prefer largest area with height closest to ~0.033m
-            buttons = [max(cand_btns, key=lambda o: o.area - 0.5 * abs(o.top - 0.033))]
-    bxy = np.asarray(buttons[0].xy, dtype=float) if buttons else (np.asarray(button_xy, dtype=float) if button_xy is not None else None)
-    drop_xy = [(bxy.tolist(), 0.052)] if bxy is not None else ()
-    sc_cubes = pg.detect(frame, h_min=0.022, min_area=0.0007, expected_area=0.0020, drop_xy=drop_xy, white_balance=white_balance)
-    cubes = [o for o in sc_cubes.objects if o.top >= 0.022 and 0.0006 <= o.area <= 0.0038]
-    # Re-assign unique contiguous IDs across targets/cubes/buttons for AnswerSheet clarity
-    for idx, o in enumerate(cubes, start=1):
-        o.id = idx
-    for idx, o in enumerate(targets, start=1):
-        o.id = idx
-    return {"scene": sc_all, "plane": sc_all.plane, "targets": targets, "cubes": cubes, "buttons": buttons, "other": []}
+# -----------------------------------------------------------------------------------------------
+# Fast table-plane-corrected depth geometry & object classification
+# -----------------------------------------------------------------------------------------------
+class FastDepthScene:
+    """Vectorized ~2 ms/frame world XYZ + flat-disc extractor for the fixed front camera."""
+
+    def __init__(self, K: np.ndarray, extrinsic: np.ndarray, z_table: float = 0.0, H: int = 256, W: int = 256):
+        self.K = np.asarray(K, dtype=np.float64)
+        self.R = np.asarray(extrinsic[:3, :3], dtype=np.float64)
+        self.t = np.asarray(extrinsic[:3, 3], dtype=np.float64)
+        self.z_table = float(z_table)
+        self.H, self.W = H, W
+        u, v = np.meshgrid(np.arange(W, dtype=np.float64), np.arange(H, dtype=np.float64))
+        fx, fy, cx, cy = self.K[0, 0], self.K[1, 1], self.K[0, 2], self.K[1, 2]
+        ray_c = np.stack([(u - cx) / fx, (v - cy) / fy, np.ones_like(u)], axis=-1)
+        self.ray_w = np.einsum("ji,hwj->hwi", self.R, ray_c)
+        self.origin_w = -self.R.T @ self.t
+
+    def xyz(self, depth_raw: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        d = np.asarray(depth_raw, dtype=np.float64)
+        if d.ndim == 3:
+            d = d[..., 0]
+        if np.nanmax(d) > 10.0:
+            d = d * 1e-3
+        pts = d[..., None] * self.ray_w + self.origin_w
+        pts[..., 2] -= self.z_table
+        valid = np.isfinite(d) & (d > 0.05) & (d < 3.0)
+        return pts, valid
+
+    def project(self, xyz: np.ndarray) -> tuple[int, int]:
+        p = np.asarray(xyz, dtype=np.float64).copy()
+        p[2] += self.z_table
+        pc = self.R @ p + self.t
+        if pc[2] <= 1e-5:
+            return -1, -1
+        u = int(round(self.K[0, 0] * pc[0] / pc[2] + self.K[0, 2]))
+        v = int(round(self.K[1, 1] * pc[1] / pc[2] + self.K[1, 2]))
+        return u, v
+
+    def flat_blobs(self, pts: np.ndarray, valid: np.ndarray, z_lo: float = 0.0040, z_hi: float = 0.0155,
+                   x_range=(-0.50, 0.45), y_range=(-0.55, 0.55), min_px: int = 16) -> list[tuple[np.ndarray, int]]:
+        px, py, pz = pts[..., 0], pts[..., 1], pts[..., 2]
+        m = (valid & (pz >= z_lo) & (pz <= z_hi)
+             & (px >= x_range[0]) & (px <= x_range[1])
+             & (py >= y_range[0]) & (py <= y_range[1]))
+        lbl, n = ndimage.label(m)
+        blobs = []
+        for k in range(1, n + 1):
+            mk = lbl == k
+            cnt = int(mk.sum())
+            if cnt < min_px:
+                continue
+            blobs.append((np.array([float(px[mk].mean()), float(py[mk].mean())]), cnt))
+        return blobs
 
 
-def classify_objects(objs: list) -> dict:
-    """Classify GeoObjects purely by geometry (top height and footprint area), independent of color/lighting."""
-    targets, cubes, buttons, other = [], [], [], []
-    for o in objs:
-        if o.top <= 0.018 and 0.0018 <= o.area <= 0.0110:
-            targets.append(o)
-        elif o.top >= 0.022 and 0.0006 <= o.area <= 0.0038:
-            cubes.append(o)
-        elif o.top >= 0.018 and o.area > 0.0038:
-            buttons.append(o)
-        else:
-            other.append(o)
-    return {"targets": targets, "cubes": cubes, "buttons": buttons, "other": other}
+def _default_K(H: int = 256, W: int = 256) -> np.ndarray:
+    return np.array([[W / 2.0, 0.0, W / 2.0], [0.0, H / 2.0, H / 2.0], [0.0, 0.0, 1.0]], dtype=np.float64)
 
 
-def color_match_score(obj: pg.GeoObject, want_color: str) -> float:
-    """Return a continuous [0, 1] match score for `want_color` combining HSV/RGB dominance & colour name."""
-    if not want_color:
-        return 0.5
-    want = "grey" if want_color == "gray" else want_color
-    col = obj.colour or {}
-    rgb = np.asarray(col.get("rgb", [128, 128, 128]), dtype=float)
-    r, g, b = float(rgb[0]), float(rgb[1]), float(rgb[2])
-    tot = max(r + g + b, 1.0)
-    rn, gn, bn = r / tot, g / tot, b / tot
-    sat = float(col.get("s", 0.0))
-    val = float(col.get("v", 0.5))
-    name = str(col.get("name", ""))
-    name_bonus = 0.25 if evc.same_colour(name, want) else 0.0
-
-    if want == "red":
-        dom = max(0.0, rn - max(gn, bn))
-        return float(np.clip(dom * 1.4 + (0.2 if sat > 0.3 else 0.0) + name_bonus, 0.0, 1.0))
-    if want == "green":
-        dom = max(0.0, gn - max(rn, bn))
-        return float(np.clip(dom * 1.4 + (0.2 if sat > 0.3 else 0.0) + name_bonus, 0.0, 1.0))
-    if want == "blue":
-        dom = max(0.0, bn - max(rn, gn))
-        return float(np.clip(dom * 1.4 + (0.2 if sat > 0.3 else 0.0) + name_bonus, 0.0, 1.0))
-    if want == "yellow":
-        dom = max(0.0, min(rn, gn) - bn)
-        return float(np.clip(dom * 2.0 + (0.2 if sat > 0.25 else 0.0) + name_bonus, 0.0, 1.0))
-    if want == "cyan":
-        dom = max(0.0, min(gn, bn) - rn)
-        return float(np.clip(dom * 2.0 + (0.2 if sat > 0.25 else 0.0) + name_bonus, 0.0, 1.0))
-    if want in ("purple", "violet", "magenta"):
-        dom = max(0.0, min(rn, bn) - gn)
-        return float(np.clip(dom * 2.0 + (0.2 if sat > 0.25 else 0.0) + name_bonus, 0.0, 1.0))
-    if want == "orange":
-        dom = max(0.0, rn - bn) * (1.0 - abs(gn / max(rn, 1e-3) - 0.5))
-        return float(np.clip(dom * 1.2 + name_bonus, 0.0, 1.0))
-    if want == "white":
-        return float(np.clip((1.0 - sat) * val + name_bonus, 0.0, 1.0))
-    if want == "black":
-        return float(np.clip((1.0 - val) * (1.0 - 0.5 * sat) + name_bonus, 0.0, 1.0))
-    if want == "grey":
-        return float(np.clip((1.0 - sat) * (1.0 - abs(val - 0.5) * 1.5) + name_bonus, 0.0, 1.0))
-    return 0.75 if evc.same_colour(name, want) else 0.1
+def _estimate_table_z(K: np.ndarray, extrinsic: np.ndarray, depth_raw: np.ndarray) -> float:
+    fds = FastDepthScene(K, extrinsic, z_table=0.0, H=depth_raw.shape[0], W=depth_raw.shape[1])
+    pts, valid = fds.xyz(depth_raw)
+    px, py, pz = pts[..., 0], pts[..., 1], pts[..., 2]
+    m = valid & (px > -0.40) & (px < 0.35) & (np.abs(py) < 0.42) & (pz > -0.04) & (pz < 0.03)
+    if m.sum() < 200:
+        return 0.0
+    zs = pz[m]
+    z0 = float(np.percentile(zs, 30))
+    inl = zs[np.abs(zs - z0) < 0.003]
+    return float(np.median(inl)) if len(inl) >= 100 else z0
 
 
-def select_target_cube(cubes_wb: list, cubes_raw: list, want_color: Optional[str]) -> tuple:
-    """Match the requested cube among detected cubes; return (idx_or_None, scores, evidence_checks)."""
-    if len(cubes_wb) == 0:
-        return None, {}, [(False, ["no cubes detected"])]
-    if len(cubes_wb) == 1:
-        if not want_color:
-            return 0, {0: 1.0}, [(True, [])]
-        s0 = color_match_score(cubes_wb[0], want_color)
-        if cubes_raw:
-            near = min(cubes_raw, key=lambda cr: float(np.linalg.norm(np.asarray(cr.xy) - np.asarray(cubes_wb[0].xy))))
-            if float(np.linalg.norm(np.asarray(near.xy) - np.asarray(cubes_wb[0].xy))) < 0.03:
-                s0 = 0.6 * s0 + 0.4 * color_match_score(near, want_color)
-        ok = s0 >= 0.35
-        return 0, {0: s0}, [(ok, [] if ok else [f"single cube colour mismatch ({cubes_wb[0].colour.get('name')} vs {want_color}, score={s0:.2f})"])]
-    if not want_color:
-        return None, {i: 0.5 for i in range(len(cubes_wb))}, [(False, ["multiple cubes but no color in instruction"])]
-
-    scores = {}
-    for i, c_wb in enumerate(cubes_wb):
-        s_wb = color_match_score(c_wb, want_color)
-        # Pair with nearest raw cube detection to blend white-balanced and raw scores
-        s_raw = s_wb
-        if cubes_raw:
-            near = min(cubes_raw, key=lambda cr: float(np.linalg.norm(np.asarray(cr.xy) - np.asarray(c_wb.xy))))
-            if float(np.linalg.norm(np.asarray(near.xy) - np.asarray(c_wb.xy))) < 0.03:
-                s_raw = color_match_score(near, want_color)
-        scores[i] = 0.6 * s_wb + 0.4 * s_raw
-
-    best_i = max(scores, key=lambda k: scores[k])
-    checks = [
-        evc.unambiguous(scores, margin=0.22, what=f"cube colour '{want_color}'"),
-        (scores[best_i] >= 0.40, [] if scores[best_i] >= 0.40 else [f"weak colour score {scores[best_i]:.2f} for '{want_color}'"]),
-    ]
-    return best_i, scores, checks
+def classify_scene_objects(scene) -> tuple[list, list, list]:
+    """Classify plus_geo Scene objects purely by 3D geometry into (targets, cubes, fixtures)."""
+    targets, cubes, fixtures = [], [], []
+    for ob in scene.objects:
+        top, area = float(ob.top), float(ob.area)
+        if 0.0030 <= top <= 0.0185 and 22e-4 <= area <= 85e-4:
+            targets.append(ob)
+        elif 0.022 <= top <= 0.070 and 7e-4 <= area <= 35e-4:
+            cubes.append(ob)
+        elif top >= 0.019 and area > 35e-4:
+            fixtures.append(ob)
+        elif top > 0.018:
+            fixtures.append(ob)
+    targets.sort(key=lambda o: (round(float(o.xy[0]), 2), round(float(o.xy[1]), 2)))
+    cubes.sort(key=lambda o: (round(float(o.xy[0]), 2), round(float(o.xy[1]), 2)))
+    return targets, cubes, fixtures
 
 
-# ---------------------------------------------------------------------------------------------------------
-# Fast depth-based target detector & occlusion-aware slot-anchored tracker
-# ---------------------------------------------------------------------------------------------------------
-def fast_detect_targets(
-    depth_mm: np.ndarray,
-    extrinsic: np.ndarray,
-    K: np.ndarray,
-    plane: tuple,
-    q: Optional[np.ndarray],
-    eef: Optional[np.ndarray],
-    finger: float,
-    slots: list,
-    button_xy: Optional[np.ndarray] = None,
-    h_range: tuple = (0.0028, 0.0165),
-    min_area: float = 0.0016,
-    expected_area: float = 0.0050,
-) -> tuple[list, list, bool]:
-    """Detect flat targets and classify each slot's visibility ('present' | 'empty' | 'occluded').
-
-    Returns: (dets_xy_list, slot_status_list, had_split)
-    """
-    P = pg.backproject(depth_mm, extrinsic, K)
-    a, b, c = plane
-    h = P[..., 2] - (a * P[..., 0] + b * P[..., 1] + c)
-    x0, x1 = -0.44, 0.40
-    y0, y1 = -0.45, 0.45
-    cell = 0.004
-    nx = int(round((x1 - x0) / cell))
-    ny = int(round((y1 - y0) / cell))
-
-    ok = (
-        np.isfinite(h) & (h > -0.01) & (h < 0.12)
-        & (P[..., 0] >= x0) & (P[..., 0] < x1)
-        & (P[..., 1] >= y0) & (P[..., 1] < y1)
-    )
-    ys, xs = np.where(ok)
-    pts3 = P[ys, xs] if len(xs) else np.zeros((0, 3))
-    hs = h[ys, xs] if len(xs) else np.zeros((0,))
-
-    # Mask robot capsules ONLY on points above the table (> 2.5 mm) for ~20x speedup
-    hi_mask = hs >= max(0.0022, h_range[0] - 0.0005)
-    if q is not None and hi_mask.any() and np.all(np.isfinite(q[:7])):
-        caps, _ = pg.robot_capsules(q, eef, finger, margin=0.012)
-        rm_hi = pg._capsule_mask(pts3[hi_mask], caps)
-        keep = np.ones(len(pts3), dtype=bool)
-        keep[hi_mask] = ~rm_hi
-        pts3 = pts3[keep]
-        hs = hs[keep]
-
-    hmap = np.full((nx, ny), -1.0, dtype=np.float32)
-    if len(pts3):
-        ix = np.clip(((pts3[:, 0] - x0) / cell).astype(int), 0, nx - 1)
-        iy = np.clip(((pts3[:, 1] - y0) / cell).astype(int), 0, ny - 1)
-        np.maximum.at(hmap, (ix, iy), hs.astype(np.float32))
-
-    tmask = (hmap >= h_range[0]) & (hmap <= h_range[1])
-    if button_xy is not None:
-        gx = x0 + (np.arange(nx) + 0.5) * cell
-        gy = y0 + (np.arange(ny) + 0.5) * cell
-        d2 = (gx[:, None] - float(button_xy[0])) ** 2 + (gy[None, :] - float(button_xy[1])) ** 2
-        tmask &= d2 > (0.056 ** 2)
-    tmask = ndimage.binary_closing(tmask, iterations=1)
-
-    lab, nc = ndimage.label(tmask, structure=np.ones((3, 3)))
-    dets = []
-    had_split = False
-    for k in range(1, nc + 1):
-        m = lab == k
-        area = float(m.sum()) * (cell * cell)
-        if area < min_area:
-            continue
-        cx, cy = np.where(m)
-        if area > 1.45 * expected_area:
-            had_split = True
-            nk = max(2, int(round(area / expected_area)))
-            pts = np.stack([x0 + (cx + 0.5) * cell, y0 + (cy + 0.5) * cell], axis=1)
-            c0 = pts[0]
-            centers = [pts[int(np.argmax(np.linalg.norm(pts - c0, axis=1)))]]
-            for _ in range(nk - 1):
-                dmin = np.min([np.linalg.norm(pts - ctr, axis=1) for ctr in centers], axis=0)
-                centers.append(pts[int(np.argmax(dmin))])
-            centers = np.array(centers)
-            for _ in range(10):
-                dmat = np.linalg.norm(pts[:, None, :] - centers[None, :, :], axis=-1)
-                asgn = np.argmin(dmat, axis=1)
-                for j in range(nk):
-                    if (asgn == j).any():
-                        centers[j] = pts[asgn == j].mean(axis=0)
-            for j in range(nk):
-                sub = pts[asgn == j]
-                if len(sub) * cell * cell >= min_area * 0.65:
-                    dets.append(centers[j])
-        else:
-            dets.append(np.array([x0 + (cx.mean() + 0.5) * cell, y0 + (cy.mean() + 0.5) * cell]))
-
-    # Classify each slot's visibility via depth ray check
-    slot_status = []
-    H_img, W_img = depth_mm.shape[:2]
-    d_m = np.asarray(depth_mm, dtype=float).squeeze() / 1000.0
-    for s in slots:
-        if any(float(np.linalg.norm(d - s)) < 0.030 for d in dets):
-            slot_status.append("present")
-            continue
-        z_s = a * float(s[0]) + b * float(s[1]) + c + 0.004
-        pt_w = np.array([[float(s[0]), float(s[1]), z_s]])
-        uv = pg.project(pt_w, extrinsic, K)[0]
-        cam_p = extrinsic[:, :3] @ pt_w[0] + extrinsic[:, 3]
-        exp_d = float(cam_p[2])
-        u, v = int(round(uv[0])), int(round(uv[1]))
-        if 3 <= u < W_img - 3 and 3 <= v < H_img - 3:
-            patch_d = d_m[v - 3:v + 4, u - 3:u + 4]
-            patch_h = h[v - 3:v + 4, u - 3:u + 4]
-            valid_p = np.isfinite(patch_d) & (patch_d > 0.05)
-            if valid_p.any():
-                occl_frac = float(np.mean(patch_d[valid_p] < exp_d - 0.015))
-                table_frac = float(np.mean((patch_h[valid_p] >= -0.004) & (patch_h[valid_p] <= max(0.0025, h_range[0] - 0.0003))))
-                if table_frac >= 0.45 and occl_frac < 0.35:
-                    slot_status.append("empty")
-                else:
-                    slot_status.append("occluded")
-            else:
-                slot_status.append("occluded")
-        else:
-            slot_status.append("occluded")
-    return dets, slot_status, had_split
-
-
-@dataclass
-class TargetTrack:
-    tid: int
-    pos: np.ndarray
-    vel: np.ndarray
-    slot: Optional[int]
-    mode: str = "anchored"       # "anchored" | "moving"
-    unseen: int = 0
-    last_seen: int = 0
-    dwell_slot: Optional[int] = None
-    dwell_cnt: int = 0
-    off_dwell_pos: Optional[np.ndarray] = None
-    off_dwell_cnt: int = 0
-    swap_count: int = 0
-    ambiguous_events: int = 0
-
-
-class SlotTargetTracker:
-    """Occlusion-aware slot-anchored multi-target tracker for VideoPlaceOrder (video & live execution)."""
-
-    def __init__(self, init_slots: list):
-        self.slots = [np.asarray(s, dtype=float)[:2].copy() for s in init_slots]
-        self.tracks = [
-            TargetTrack(tid=i, pos=self.slots[i].copy(), vel=np.zeros(2), slot=i, mode="anchored")
-            for i in range(len(self.slots))
+def detect_scene_robust(fr, white_balance: bool = True):
+    """Geometry-first two-pass detection:
+    Pass 1 (h_min=0.005, fallback 0.003): flat targets & button fixtures.
+    Pass 2 (h_min=0.022, expected_area=0.0018, buttons dropped): dedicated cube slice so 50cm2 targets
+    never skew median area and touching cubes are cleanly split by color and area."""
+    sc = pg.detect(fr, h_min=0.005, white_balance=white_balance)
+    tgts, cubes, fix = classify_scene_objects(sc)
+    if len(tgts) < 2:
+        sc2 = pg.detect(fr, h_min=0.003, white_balance=white_balance)
+        tgts2, cubes2, fix2 = classify_scene_objects(sc2)
+        if len(tgts2) > len(tgts):
+            sc, tgts, cubes, fix = sc2, tgts2, cubes2, fix2
+    # Identify real button fixtures (top <= 3.65cm, area >= 44cm2) vs possibly merged 4cm cubes
+    buttons = [f for f in fix if float(f.top) <= 0.0365 and float(f.area) >= 44e-4]
+    btn_drops = [(np.asarray(b.xy, dtype=float), 0.052) for b in buttons]
+    try:
+        sc_c = pg.detect(fr, h_min=0.022, expected_area=0.0018, drop_xy=btn_drops, white_balance=white_balance)
+        cubes_hi = [
+            o for o in sc_c.objects
+            if 0.024 <= float(o.top) <= 0.070 and 6e-4 <= float(o.area) <= 38e-4
+            and all(float(np.linalg.norm(np.asarray(o.xy) - bxy)) > 0.048 for bxy, _ in btn_drops)
         ]
-        self.history: dict[int, list] = {i: [] for i in range(len(self.slots))}
-        self.swap_events = 0
-        self.ambiguous_snaps = 0
-        self.split_frames = 0
-        self.last_t = 0
+        cubes_hi.sort(key=lambda o: (round(float(o.xy[0]), 2), round(float(o.xy[1]), 2)))
+        if len(cubes_hi) >= len(cubes):
+            cubes = cubes_hi
+            fix = buttons
+    except Exception:
+        pass
+    return sc, tgts, cubes, fix
 
-    def step(self, t_idx: int, dets: list, sstat: list, had_split: bool = False):
-        if had_split:
-            self.split_frames += 1
-        dt_f = max(1, min(10, int(t_idx - self.last_t))) if t_idx > self.last_t else 1
-        self.last_t = t_idx
-        N = len(self.slots)
 
-        # 1) Partition detections into slot-aligned vs off-slot
-        slot_dets = {}
-        free_det_idxs = []
-        for j, d in enumerate(dets):
-            dists = [float(np.linalg.norm(d - s)) for s in self.slots]
-            ns = int(np.argmin(dists)) if dists else -1
-            if ns >= 0 and dists[ns] < 0.030 and ns not in slot_dets:
-                slot_dets[ns] = j
+# -----------------------------------------------------------------------------------------------
+# Cube color scoring & lighting anomaly detection
+# -----------------------------------------------------------------------------------------------
+def detect_lighting_anomaly(rgb: np.ndarray, pts: np.ndarray, valid: np.ndarray) -> tuple[bool, str]:
+    """Detect dim/bright/tinted/spotted lighting on the tabletop (e.g. light_static_color)."""
+    px, py, pz = pts[..., 0], pts[..., 1], pts[..., 2]
+    tbl = valid & (px > -0.35) & (px < 0.30) & (np.abs(py) < 0.38) & (np.abs(pz) < 0.004)
+    if tbl.sum() < 200:
+        return False, "insufficient table pixels"
+    vals = rgb[tbl].astype(np.float64)
+    mean_rgb = vals.mean(axis=0)
+    lum = vals.mean(axis=1)
+    reasons = []
+    if mean_rgb.mean() < 95.0:
+        reasons.append(f"dim(mean={mean_rgb.mean():.0f})")
+    elif mean_rgb.mean() > 175.0:
+        reasons.append(f"bright(mean={mean_rgb.mean():.0f})")
+    lum_p90_p10 = float(np.percentile(lum, 92) - np.percentile(lum, 8))
+    if lum_p90_p10 > 68.0:
+        reasons.append(f"spotlight(p92-p8={lum_p90_p10:.0f})")
+    if mean_rgb[2] > mean_rgb[0] * 0.90 or mean_rgb[1] > mean_rgb[0] * 0.95:
+        reasons.append(f"tinted(rgb={mean_rgb.round(0).astype(int).tolist()})")
+    return bool(reasons), ", ".join(reasons)
+
+
+def color_match_score(ob, target_color: str) -> float:
+    """Return similarity score in [-1, 1] between a GeoObject's colour and `target_color`."""
+    col = ob.colour or {}
+    rgb = np.asarray(col.get("rgb", [128, 128, 128]), dtype=np.float64) / 255.0
+    name = str(col.get("name", "")).lower()
+    norm_name = _COLOR_SYNONYMS.get(name, name)
+    bonus = 0.25 if norm_name == target_color else 0.0
+    ref = _COLOR_REFS.get(target_color)
+    if ref is None:
+        return bonus
+    if target_color in ("white", "black", "grey"):
+        dist = float(np.linalg.norm(rgb - ref)) / np.sqrt(3.0)
+        return (1.0 - dist) + bonus
+    n_rgb = np.linalg.norm(rgb)
+    n_ref = np.linalg.norm(ref)
+    cos = float(np.dot(rgb, ref) / (n_rgb * n_ref + 1e-8))
+    sat = float((rgb.max() - rgb.min()) / (rgb.max() + 1e-6))
+    return 0.65 * cos + 0.25 * sat + bonus
+
+
+def match_cube_to_color(cubes_front: list, cubes_wrist: list, target_color: str,
+                        lighting_anom: bool, sheet: Optional[AnswerSheet], current_rgb: np.ndarray,
+                        log) -> tuple[int, bool, dict]:
+    """Identify index in `cubes_front` matching `target_color`. Proactively calls high-effort VLM when uncertain."""
+    if not cubes_front:
+        return -1, True, {"reason": "no cubes detected"}
+    if len(cubes_front) == 1:
+        return 0, False, {"route": "single_cube", "color": cubes_front[0].colour.get("name")}
+
+    scores = []
+    wrist_agree = []
+    for i, c in enumerate(cubes_front):
+        sf = color_match_score(c, target_color)
+        sw = None
+        w_name = None
+        if cubes_wrist:
+            dists = [float(np.linalg.norm(np.asarray(c.xy) - np.asarray(w.xy))) for w in cubes_wrist]
+            j = int(np.argmin(dists))
+            if dists[j] < 0.045:
+                sw = color_match_score(cubes_wrist[j], target_color)
+                w_name = _COLOR_SYNONYMS.get(str(cubes_wrist[j].colour.get("name", "")).lower(), "")
+        s_comb = 0.55 * sf + 0.45 * sw if sw is not None else sf
+        scores.append(s_comb)
+        f_name = _COLOR_SYNONYMS.get(str(c.colour.get("name", "")).lower(), "")
+        wrist_agree.append((w_name is None) or (w_name == f_name))
+
+    order = np.argsort(scores)[::-1]
+    best_i = int(order[0])
+    margin = float(scores[order[0]] - scores[order[1]]) if len(order) > 1 else 1.0
+    name_matches = [i for i, c in enumerate(cubes_front)
+                    if _COLOR_SYNONYMS.get(str(c.colour.get("name", "")).lower(), "") == target_color]
+
+    reasons = []
+    if lighting_anom:
+        reasons.append("anomalous_lighting")
+    if margin < 0.22:
+        reasons.append(f"low_margin({margin:.2f})")
+    if len(name_matches) != 1 or name_matches[0] != best_i:
+        reasons.append(f"name_matches={name_matches}_vs_best={best_i}")
+    if not all(wrist_agree):
+        reasons.append("front_wrist_disagree")
+    if len(cubes_front) > 3:
+        reasons.append(f"extra_cubes({len(cubes_front)})")
+    if target_color not in ("red", "green", "blue"):
+        reasons.append(f"unseen_color({target_color})")
+
+    info = {
+        "scores": [round(float(x), 3) for x in scores],
+        "margin": round(margin, 3),
+        "best_geo": best_i,
+        "trigger_reasons": reasons,
+        "route": "evidence",
+    }
+    if reasons and sheet is not None:
+        cands = []
+        for idx, c in enumerate(cubes_front, start=1):
+            cands.append({
+                "id": idx,
+                "bbox": c.bbox,
+                "xy": f"({c.xy[0]:+.3f}, {c.xy[1]:+.3f})",
+                "top_cm": f"{c.top * 100:.1f}",
+            })
+        q = (f"Which single numbered cube (1..{len(cands)}) is the {target_color} cube? "
+             f"Look closely at the actual cube color in the image and zoomed crops, accounting for any colored "
+             f"spotlights or shadows on the table. Ignore flat circular targets and any square button.")
+        log(f"  vpo cube VLM verify ({', '.join(reasons)}): querying effort={sheet.effort}")
+        ans = sheet.ask(q, candidates=cands, current=current_rgb, keys=[], hint=None,
+                        blends=False, crops=1, n_answers=1)
+        info["vlm"] = {"ok": ans.ok, "ids": ans.ids, "conf": ans.confidence, "reason": ans.reason, "lat": round(ans.latency, 1)}
+        if ans.ok and ans.ids and 1 <= ans.ids[0] <= len(cubes_front):
+            chosen = ans.ids[0] - 1
+            info["route"] = "model"
+            if chosen != best_i:
+                log(f"  vpo cube VLM OVERRODE geo {best_i} -> {chosen} ({ans.reason})")
             else:
-                free_det_idxs.append(j)
+                log(f"  vpo cube VLM confirmed cube {chosen} ({ans.confidence}, {ans.latency:.1f}s)")
+            return chosen, (ans.confidence == "low"), info
+        log(f"  vpo cube VLM failed ({ans.reason}); keeping geo best {best_i}")
+        return best_i, True, info
+    return best_i, bool(reasons), info
 
-        # 2) Update anchored tracks; occluded anchored tracks STAY anchored (never stolen!)
-        used_dets = set()
-        moving_ids = []
-        for tr in self.tracks:
-            if tr.mode == "anchored":
-                sid = tr.slot
-                if sid is not None and sid in slot_dets:
-                    j = slot_dets[sid]
-                    tr.pos = dets[j].copy()
-                    tr.vel = np.zeros(2)
-                    tr.unseen = 0
-                    tr.last_seen = t_idx
-                    used_dets.add(j)
-                elif sid is not None and sid < len(sstat) and sstat[sid] == "occluded":
-                    tr.vel = np.zeros(2)
-                else:
-                    # Slot is truly empty -> track departed!
-                    tr.mode = "moving"
-                    tr.slot = None
-                    tr.unseen = 0
-                    tr.dwell_slot = None
-                    tr.dwell_cnt = 0
-                    tr.off_dwell_pos = None
-                    tr.off_dwell_cnt = 0
-                    tr.swap_count += 1
-                    moving_ids.append(tr.tid)
-            else:
-                moving_ids.append(tr.tid)
 
-        # 3) Match moving tracks to remaining detections via constant-velocity Hungarian assignment
-        rem_dets = [j for j in range(len(dets)) if j not in used_dets]
-        if moving_ids and rem_dets:
-            preds = [
-                self.tracks[i].pos + self.tracks[i].vel * min(dt_f, 10) * (0.85 ** self.tracks[i].unseen)
-                for i in moving_ids
-            ]
-            cost = np.full((len(moving_ids), len(rem_dets)), 1e6)
-            for a_idx, i in enumerate(moving_ids):
-                gate = 0.14 + 0.03 * min(self.tracks[i].unseen, 8)
-                for b_idx, j in enumerate(rem_dets):
-                    dist = float(np.linalg.norm(dets[j] - preds[a_idx]))
-                    if dist <= gate:
-                        cost[a_idx, b_idx] = dist
-            ri, ci = linear_sum_assignment(cost)
-            matched_m = set()
-            for a_idx, b_idx in zip(ri, ci):
-                if cost[a_idx, b_idx] < 1e5:
-                    i = moving_ids[a_idx]
-                    j = rem_dets[b_idx]
-                    tr = self.tracks[i]
-                    xy = dets[j]
-                    dt_s = max(1, t_idx - tr.last_seen) if t_idx > tr.last_seen else 1
-                    v = (xy - tr.pos) / dt_s
-                    spd = float(np.linalg.norm(v))
-                    tr.vel = 0.6 * v + 0.4 * tr.vel if tr.unseen == 0 else v
-                    tr.pos = xy.copy()
-                    tr.unseen = 0
-                    tr.last_seen = t_idx
-                    matched_m.add(i)
+# -----------------------------------------------------------------------------------------------
+# Two-lane / general permutation swap solver + target-focused VLM ambiguity resolver
+# -----------------------------------------------------------------------------------------------
+def _arc_points(p_a: np.ndarray, p_b: np.ndarray, s: float, lane_offset: float) -> tuple[np.ndarray, np.ndarray]:
+    u = 0.5 - 0.5 * np.cos(np.pi * s)
+    d = p_b - p_a
+    L = float(np.linalg.norm(d))
+    base = (1.0 - u) * p_a + u * p_b
+    if L < 1e-6 or lane_offset <= 1e-6:
+        return base, base
+    perp = np.array([-d[1], d[0]]) / L
+    bump = np.sin(np.pi * s) * lane_offset
+    return base + bump * perp, base - bump * perp
 
-                    # Velocity-gated anchoring onto a free slot (prevents mid-flight pass-over anchoring!)
-                    dists = [float(np.linalg.norm(xy - s)) for s in self.slots]
-                    ns = int(np.argmin(dists)) if dists else -1
-                    occ_slots = {t.slot for t in self.tracks if t.mode == "anchored"}
-                    if ns >= 0 and dists[ns] < 0.025 and ns not in occ_slots:
-                        if tr.dwell_slot == ns:
-                            tr.dwell_cnt += 1
-                        else:
-                            tr.dwell_slot = ns
-                            tr.dwell_cnt = 1
-                        # Frame-rate invariant stopping check: NEVER anchor mid-flight while moving fast!
-                        if spd < 0.0035 or (tr.dwell_cnt >= 2 and spd < 0.0065 and dists[ns] < 0.015):
-                            tr.mode = "anchored"
-                            tr.slot = ns
-                            tr.vel = np.zeros(2)
-                            self.swap_events += 1
-                        tr.off_dwell_pos = None
-                        tr.off_dwell_cnt = 0
+
+def _score_directed_arc(pa: np.ndarray, pb: np.ndarray, win_blobs: list, ts_win: list[int],
+                        t0: float, t1: float, lo: float, sign: float) -> tuple[float, list[np.ndarray]]:
+    c_sum, c_cnt = 0.0, 0
+    series = []
+    denom = max(1.0, t1 - t0)
+    for idx_f, t in enumerate(ts_win):
+        s = float(np.clip((t - t0) / denom, 0.0, 1.0))
+        q_pos, q_neg = _arc_points(pa, pb, s, lo)
+        q = q_pos if sign > 0 else q_neg
+        series.append(q)
+        if 0.08 <= s <= 0.92:
+            blobs = win_blobs[idx_f]
+            if blobs:
+                d = min(float(np.linalg.norm(bx - q)) for bx, _ in blobs)
+                c_sum += min(d, 0.08)
+                c_cnt += 1
+    return (c_sum / c_cnt if c_cnt > 0 else 0.08), series
+
+
+def _score_permutation_at_phase(perm_edges: list[tuple[int, int]], win_blobs: list, slots: list[np.ndarray],
+                                ts_win: list[int], t0: float, t1: float,
+                                allow_straight: bool = False,
+                                static_xy: Optional[list[np.ndarray]] = None) -> tuple[float, float, float]:
+    edge_set = set(perm_edges)
+    visited = set()
+    all_series = []
+    pred_costs = []
+    lo_grid = (0.0, 0.05, 0.08, 0.10, 0.13) if allow_straight else (0.05, 0.08, 0.10, 0.13)
+
+    for a, b in perm_edges:
+        if (a, b) in visited:
+            continue
+        if (b, a) in edge_set:
+            visited.add((a, b))
+            visited.add((b, a))
+            best_c, best_sa, best_sb = 1e9, None, None
+            for lo in lo_grid:
+                signs = (1.0,) if lo == 0.0 else (1.0, -1.0)
+                for sign in signs:
+                    ca, sa = _score_directed_arc(slots[a], slots[b], win_blobs, ts_win, t0, t1, lo, sign)
+                    cb, sb = _score_directed_arc(slots[b], slots[a], win_blobs, ts_win, t0, t1, lo, sign)
+                    c_pair = 0.5 * (ca + cb)
+                    if c_pair < best_c:
+                        best_c, best_sa, best_sb = c_pair, sa, sb
+            pred_costs.append(best_c)
+            pred_costs.append(best_c)
+            all_series.append(best_sa)
+            all_series.append(best_sb)
+        else:
+            visited.add((a, b))
+            best_c, best_s = 1e9, None
+            for lo in (0.0, 0.05, 0.09):
+                signs = (1.0,) if lo == 0.0 else (1.0, -1.0)
+                for sign in signs:
+                    c, ser = _score_directed_arc(slots[a], slots[b], win_blobs, ts_win, t0, t1, lo, sign)
+                    if c < best_c:
+                        best_c, best_s = c, ser
+            pred_costs.append(best_c)
+            all_series.append(best_s)
+
+    pred_to_obs = float(np.mean(pred_costs)) if pred_costs else 1.0
+    o2p_sum, o2p_cnt = 0.0, 0
+    denom = max(1.0, t1 - t0)
+    for idx_f, t in enumerate(ts_win):
+        s = float(np.clip((t - t0) / denom, 0.0, 1.0))
+        if s < 0.12 or s > 0.88:
+            continue
+        preds_t = [ser[idx_f] for ser in all_series]
+        if not preds_t:
+            continue
+        for bx, cnt in win_blobs[idx_f]:
+            if cnt < 55:
+                continue
+            if static_xy and min(float(np.linalg.norm(bx - sx)) for sx in static_xy) <= 0.055:
+                continue
+            if min(float(np.linalg.norm(bx - sl)) for sl in slots) > 0.028:
+                d = min(float(np.linalg.norm(bx - qp)) for qp in preds_t)
+                o2p_sum += min(d, 0.12)
+                o2p_cnt += 1
+    obs_to_pred = o2p_sum / max(1, o2p_cnt)
+    return pred_to_obs + 1.5 * obs_to_pred, pred_to_obs, obs_to_pred
+
+
+def score_permutation_opt(perm_edges: list[tuple[int, int]], win_blobs: list, slots: list[np.ndarray],
+                          ts_win: list[int], t_first: int, t_last: int,
+                          allow_straight: bool = False,
+                          static_xy: Optional[list[np.ndarray]] = None) -> tuple[float, float, float]:
+    pad_grid = [(3.5, 3.5), (6.0, 2.0), (2.0, 6.0), (6.5, 6.5), (1.0, 1.0)]
+    best = (1e9, 1e9, 1e9)
+    for pl, pr_pad in pad_grid:
+        t0, t1 = float(t_first) - pl, float(t_last) + pr_pad
+        if t1 - t0 < 10.0:
+            mid = 0.5 * (t0 + t1)
+            t0, t1 = mid - 13.0, mid + 13.0
+        res = _score_permutation_at_phase(perm_edges, win_blobs, slots, ts_win, t0, t1,
+                                          allow_straight=allow_straight, static_xy=static_xy)
+        if res[0] < best[0]:
+            best = res
+    return best
+
+
+def _all_perfect_matchings(items: list[int]):
+    if not items:
+        yield []
+        return
+    if len(items) % 2 != 0:
+        return
+    first = items[0]
+    for i in range(1, len(items)):
+        pair = (first, items[i])
+        rest = items[1:i] + items[i + 1:]
+        for sub in _all_perfect_matchings(rest):
+            yield [pair] + sub
+
+
+def _matching_to_edges(matching: list[tuple[int, int]]) -> list[tuple[int, int]]:
+    edges = []
+    for a, b in matching:
+        edges.append((a, b))
+        edges.append((b, a))
+    return edges
+
+
+def _three_cycles(items: list[int]) -> list[list[tuple[int, int]]]:
+    a, b, c = items
+    return [[(a, b), (b, c), (c, a)], [(a, c), (c, b), (b, a)]]
+
+
+def _split_long_window(idxs: np.ndarray, sample_idx: np.ndarray, empty_mat: np.ndarray, M: int) -> list[np.ndarray]:
+    if len(idxs) < 4:
+        return [idxs]
+    span = int(sample_idx[idxs[-1]] - sample_idx[idxs[0]])
+    if span <= 38:
+        return [idxs]
+    counts = empty_mat[idxs].sum(axis=1)
+    best_cut, best_score = None, -1.0
+    for c in range(1, len(idxs) - 1):
+        t_left = sample_idx[idxs[c - 1]] - sample_idx[idxs[0]]
+        t_right = sample_idx[idxs[-1]] - sample_idx[idxs[c]]
+        if t_left < 8 or t_right < 8:
+            continue
+        left_slots = set(np.where(empty_mat[idxs[:c]].any(axis=0))[0].tolist())
+        right_slots = set(np.where(empty_mat[idxs[c:]].any(axis=0))[0].tolist())
+        overlap = len(left_slots & right_slots) / max(1, len(left_slots | right_slots))
+        left_max = int(counts[:c].max()) if c > 0 else 0
+        right_max = int(counts[c + 1:].max()) if c + 1 < len(counts) else 0
+        is_zero_bridge = (int(counts[c]) == 0 and left_max >= 1 and right_max >= 1)
+        is_deep_valley = (span > 44 and int(counts[c]) < min(left_max, right_max) and int(counts[c]) <= 1)
+        score = (1.5 if is_zero_bridge else (1.0 - overlap)) - 0.15 * float(counts[c])
+        if (overlap < 0.5 or is_zero_bridge or is_deep_valley) and score > best_score:
+            best_score, best_cut = score, c
+    if best_cut is not None:
+        return _split_long_window(idxs[:best_cut], sample_idx, empty_mat, M) + \
+               _split_long_window(idxs[best_cut:], sample_idx, empty_mat, M)
+    return [idxs]
+
+
+def _vlm_verify_swap_window(sheet: AnswerSheet, rgb_seq: np.ndarray, sample_idx: np.ndarray,
+                            win_idxs: list[int], slots: list[np.ndarray], slot_uvs: list[tuple[int, int]],
+                            active: list[int], occ_cands: list[int], n_pairs: int,
+                            focus_slot: Optional[int], log) -> Optional[list[tuple[int, int]]]:
+    """Query high-effort VLM with dense local frames covering the exact swap window (unbiased, mark_keys=False)."""
+    if sheet is None or not win_idxs:
+        return None
+    pick = np.unique(np.linspace(0, len(win_idxs) - 1, min(6, len(win_idxs))).round().astype(int))
+    chosen_idxs = [win_idxs[i] for i in pick]
+    cands = []
+    for i, (u, v) in enumerate(slot_uvs, start=1):
+        u0, v0, u1, v1 = max(0, u - 14), max(0, v - 14), min(255, u + 14), min(255, v + 14)
+        status = "emptied" if (i - 1) in active else ("arm_occluded" if (i - 1) in occ_cands else "stationary")
+        cands.append({
+            "id": i,
+            "bbox": [u0, v0, u1, v1],
+            "xy": f"({slots[i - 1][0]:+.3f}, {slots[i - 1][1]:+.3f})",
+            "depth_status": status,
+        })
+    keys = [(f"swap frame t={int(sample_idx[k])}", rgb_seq[k]) for k in chosen_idxs[1:]]
+    if focus_slot is not None:
+        fs1 = focus_slot + 1
+        participating = sorted(set(active) | set(occ_cands))
+        if focus_slot in active:
+            other_1b = [s + 1 for s in participating if s != focus_slot]
+            q = (f"In this short clip of consecutive frames, flat circular targets slide along arcs and swap slots. "
+                 f"Depth confirms slot {fs1} EMPTIED and exchanged targets with one of the other active slots {other_1b} "
+                 f"(it did NOT stay at slot {fs1}). Trace the target that leaves slot {fs1} in current.png across all key "
+                 f"frames from departure to arrival. Which single slot number from {other_1b} does it land on? "
+                 f"Return exactly 1 slot number.")
+            valid_dsts = set(s for s in participating if s != focus_slot)
+        else:
+            cand_1b = [s + 1 for s in participating]
+            q = (f"In this short clip of consecutive frames, flat circular targets slide between numbered slots. "
+                 f"Slot {fs1} was partially occluded by the robot arm. Trace whether the target at slot {fs1} swapped "
+                 f"with one of {cand_1b}, or stayed stationary at slot {fs1}. Return exactly 1 slot number.")
+            valid_dsts = set(participating) | {focus_slot}
+        log(f"  vpo swap VLM focus S{focus_slot} (id={fs1}) t=[{int(sample_idx[win_idxs[0]])}..{int(sample_idx[win_idxs[-1]])}] "
+            f"active={active} occ={occ_cands}")
+        ans = sheet.ask(q, candidates=cands, current=rgb_seq[chosen_idxs[0]], keys=keys,
+                        hint=None, mark_keys=False, blends=False, crops=0, n_answers=1)
+        if not ans.ok or len(ans.ids) != 1 or ans.confidence == "low":
+            log(f"  vpo swap VLM unusable (ok={ans.ok} ids={ans.ids} conf={ans.confidence} reason={ans.reason})")
+            return None
+        dst = ans.ids[0] - 1
+        if dst < 0 or dst >= len(slots) or (valid_dsts and dst not in valid_dsts):
+            log(f"  vpo swap VLM returned invalid/non-participating dst S{dst} (valid={sorted(valid_dsts)}); ignoring")
+            return None
+        log(f"  vpo swap VLM tracked S{focus_slot} -> S{dst} (conf={ans.confidence}, {ans.latency:.1f}s): {ans.reason}")
+        return [(focus_slot, dst), (dst, focus_slot)] if dst != focus_slot else []
+    # General multi-pair query
+    n_ans = 2 * n_pairs
+    q = (f"In this short clip of consecutive frames, {n_pairs} pair(s) of flat circular targets slide and exchange places. "
+         f"Trace each moving target's arc independently from entry to exit. "
+         f"Return {n_ans} slot numbers ordered as pairs [a1, b1, ...] where a1 swapped with b1.")
+    ans = sheet.ask(q, candidates=cands, current=rgb_seq[chosen_idxs[0]], keys=keys,
+                    hint=None, mark_keys=False, blends=False, crops=0, n_answers=n_ans)
+    if not ans.ok or len(ans.ids) != n_ans or ans.confidence == "low":
+        return None
+    zero_ids = [x - 1 for x in ans.ids]
+    if any(x < 0 or x >= len(slots) for x in zero_ids) or len(set(zero_ids)) != n_ans:
+        return None
+    return _matching_to_edges([(zero_ids[2 * k], zero_ids[2 * k + 1]) for k in range(n_pairs)])
+
+
+def _solve_continuous_fallback(fds: FastDepthScene, depth_vid: np.ndarray, sample_idx: np.ndarray,
+                               start_k: int, start_xy: np.ndarray, slots_ex: list[np.ndarray],
+                               z_lo: float, z_hi: float) -> int:
+    """Track a single target continuously from frame start_k (at start_xy) to exec_t0 if slots aren't invariant."""
+    cur_xy = start_xy.copy()
+    vel = np.zeros(2)
+    last_t = int(sample_idx[start_k])
+    unseen = 0
+    for k in range(start_k + 1, len(sample_idx)):
+        t = int(sample_idx[k])
+        pts, valid = fds.xyz(depth_vid[k])
+        dets = [b[0] for b in fds.flat_blobs(pts, valid, z_lo=z_lo, z_hi=z_hi)]
+        if not dets:
+            unseen += 1
+            continue
+        dt = max(1, t - last_t)
+        pred = cur_xy + vel * min(dt, 10) * 0.5
+        gate = 0.065 + 0.015 * min(unseen, 12)
+        best_xy = min(dets, key=lambda xy: min(float(np.linalg.norm(xy - pred)), float(np.linalg.norm(xy - cur_xy))))
+        d = min(float(np.linalg.norm(best_xy - pred)), float(np.linalg.norm(best_xy - cur_xy)))
+        if d < gate:
+            vel = 0.5 * vel + 0.5 * (best_xy - cur_xy) / dt
+            cur_xy = best_xy.copy()
+            last_t = t
+            unseen = 0
+        else:
+            unseen += 1
+            vel *= 0.7
+    dists = [float(np.linalg.norm(s - cur_xy)) for s in slots_ex]
+    return int(np.argmin(dists)) if dists else 0
+
+
+def solve_conditioning_video(rgb_vid: np.ndarray, depth_vid: np.ndarray, eef_vid: np.ndarray,
+                             grip_vid: np.ndarray, src_idx: np.ndarray, fds: FastDepthScene,
+                             slots0: list[np.ndarray], slots_ex: list[np.ndarray],
+                             cubes0: list, cubes_ex: list, target_cube_idx_ex: int,
+                             req_ord: int, target_top_med: float,
+                             sheet: Optional[AnswerSheet], log,
+                             fixtures_xy: Optional[list[np.ndarray]] = None) -> dict:
+    """Solve the conditioning video using target-focused forward swap tracking from the requested drop!"""
+    t_start_wall = time.time()
+    N_s = len(src_idx)
+    dt_med = float(np.median(np.diff(src_idx))) if N_s > 1 else 1.0
+    M = len(slots0)
+    z_thresh = max(0.0025, min(0.0050, 0.52 * target_top_med))
+    z_hi_tgt = max(0.0145, target_top_med + 0.007)
+
+    max_slot_diff = 9.9
+    if M > 0 and len(slots_ex) > 0:
+        d_s0_to_ex = [min(float(np.linalg.norm(p - q)) for q in slots_ex) for p in slots0]
+        if len(slots_ex) == M:
+            max_slot_diff = max(d_s0_to_ex)
+        else:
+            # Handle single-frame occlusion/glitch at demo_t0 where slots0 is a clean subset of stationary slots_ex
+            matched_frac = sum(1 for d in d_s0_to_ex if d <= 0.028) / max(1, len(d_s0_to_ex))
+            if len(slots_ex) >= 2 and matched_frac >= 0.75:
+                pts0, val0 = fds.xyz(depth_vid[0])
+                pz0 = pts0[..., 2]
+                occ_or_present = 0
+                for sx in slots_ex:
+                    u0, v0 = fds.project(np.array([sx[0], sx[1], max(0.005, target_top_med)]))
+                    if 3 <= u0 < fds.W - 3 and 3 <= v0 < fds.H - 3:
+                        pv0 = val0[v0 - 3:v0 + 4, u0 - 3:u0 + 4]
+                        if (not pv0.any()) or float(np.median(pz0[v0 - 3:v0 + 4, u0 - 3:u0 + 4][pv0])) >= z_thresh:
+                            occ_or_present += 1
                     else:
-                        tr.dwell_slot = None
-                        tr.dwell_cnt = 0
-                        # Non-slot resting adaptation: if target stops cleanly at a new place for >=4 frames
-                        if tr.off_dwell_pos is not None and float(np.linalg.norm(xy - tr.off_dwell_pos)) < 0.015:
-                            tr.off_dwell_cnt += 1
-                        else:
-                            tr.off_dwell_pos = xy.copy()
-                            tr.off_dwell_cnt = 1
-                        if tr.off_dwell_cnt >= 4 and spd < 0.002:
-                            # Claim an empty unused slot coordinate by updating it to this new resting position
-                            free_slots = [s_i for s_i in range(N) if s_i not in occ_slots and (s_i >= len(sstat) or sstat[s_i] == "empty")]
-                            if free_slots:
-                                chosen_s = min(free_slots, key=lambda s_i: float(np.linalg.norm(self.slots[s_i] - xy)))
-                                self.slots[chosen_s] = xy.copy()
-                                tr.mode = "anchored"
-                                tr.slot = chosen_s
-                                tr.vel = np.zeros(2)
-                                tr.off_dwell_cnt = 0
-            for i in moving_ids:
-                if i not in matched_m:
-                    self.tracks[i].unseen += 1
-                    if self.tracks[i].unseen > 5:
-                        self.tracks[i].vel *= 0.7
-        elif moving_ids:
-            for i in moving_ids:
-                self.tracks[i].unseen += 1
+                        occ_or_present += 1
+                if occ_or_present / len(slots_ex) >= 0.75:
+                    max_slot_diff = float(np.median(d_s0_to_ex))
+    slot_invariant = (len(slots_ex) >= 2 and max_slot_diff <= 0.028)
+    slots = [np.asarray(s, dtype=float) for s in (slots_ex if slot_invariant else (slots0 if slots0 else slots_ex))]
+    M = len(slots)
 
-        # 4) Quiet-frame global snap when all off-slot motion has ended
-        still_moving = [tr for tr in self.tracks if tr.mode == "moving"]
-        if still_moving and len(free_det_idxs) == 0:
-            occ_slots = {t.slot for t in self.tracks if t.mode == "anchored"}
-            free_slots = [s_i for s_i in range(N) if s_i not in occ_slots]
-            if len(still_moving) == len(free_slots) and all(s_i < len(sstat) and sstat[s_i] != "empty" for s_i in free_slots):
-                cost = np.zeros((len(still_moving), len(free_slots)))
-                for a_idx, tr in enumerate(still_moving):
-                    pr = tr.pos + tr.vel * min(dt_f, 10)
-                    for b_idx, s_i in enumerate(free_slots):
-                        cost[a_idx, b_idx] = float(np.linalg.norm(self.slots[s_i] - pr))
-                ri, ci = linear_sum_assignment(cost)
-                # Check ambiguity if >= 2 tracks snapped simultaneously with close alternative cost
-                if len(still_moving) >= 2:
-                    best_c = float(sum(cost[a, b] for a, b in zip(ri, ci)))
-                    # Check swapped cost for 2 tracks
-                    if len(still_moving) == 2:
-                        alt_c = float(cost[0, 1 - ci[0]] + cost[1, 1 - ci[1]]) if ci[0] != ci[1] else 1e9
-                        if alt_c - best_c < 0.03:
-                            self.ambiguous_snaps += 1
-                            for tr in still_moving:
-                                tr.ambiguous_events += 1
-                for a_idx, b_idx in zip(ri, ci):
-                    tr = still_moving[a_idx]
-                    s_i = free_slots[b_idx]
-                    tr.mode = "anchored"
-                    tr.slot = s_i
-                    tr.pos = self.slots[s_i].copy()
-                    tr.vel = np.zeros(2)
-                    tr.unseen = 0
-                    self.swap_events += 1
+    # 1. Track EVERY cube's (grasp, release) placement events first! (Filters out button presses via finger width!)
+    min_len = 1 if dt_med > 2.5 else 3
+    demo_ev = gripper_events(grip_vid[:, 0], closed=0.032, min_len=min_len)
+    grasp_release_pairs = []
+    cur_grasp = None
+    for idx_e, kind in demo_ev:
+        if kind == "grasp":
+            cur_grasp = idx_e
+        elif kind == "release" and cur_grasp is not None:
+            mid_slice = grip_vid[cur_grasp:max(cur_grasp + 1, idx_e), 0]
+            if len(mid_slice) >= 4:
+                mid_slice = mid_slice[1:-1]
+            med_f = float(np.median(mid_slice)) if len(mid_slice) > 0 else 0.0
+            if 0.006 <= med_f <= 0.034:
+                grasp_release_pairs.append((cur_grasp, idx_e, med_f))
+            cur_grasp = None
 
-        for tr in self.tracks:
-            self.history[tr.tid].append((t_idx, tr.pos.copy(), tr.slot))
+    n_cubes = len(cubes0)
+    cube_pos = [np.asarray(c.xy, dtype=float).copy() for c in cubes0]
+    cube_visits = [[] for _ in range(n_cubes)]  # [(frame_k, src_t, slot_then, drop_xy)]
+    rad = max(2, int(round(10.0 / dt_med)))
+    unmatched_grasps = 0
 
-    def pos_at(self, tid: int, t_idx: int) -> np.ndarray:
-        hist = self.history[tid]
-        if not hist:
-            return self.tracks[tid].pos.copy()
-        best = min(hist, key=lambda x: abs(x[0] - t_idx))
-        return best[1]
+    for gi, ri, med_f in grasp_release_pairs:
+        w_g = slice(max(0, gi - rad), min(N_s, gi + rad + 1))
+        g_zmin = w_g.start + int(np.argmin(eef_vid[w_g, 2]))
+        g_xy = eef_vid[g_zmin, :2].copy()
+        w_r = slice(max(0, ri - rad), min(N_s, ri + rad + 1))
+        r_zmin = w_r.start + int(np.argmin(eef_vid[w_r, 2]))
+        r_xy = eef_vid[r_zmin, :2].copy()
 
-    def bijection_ok(self) -> bool:
-        anchored_slots = [tr.slot for tr in self.tracks if tr.mode == "anchored" and tr.slot is not None]
-        return len(anchored_slots) == len(self.slots) and len(set(anchored_slots)) == len(self.slots)
+        if n_cubes == 0:
+            continue
+        dists = [float(np.linalg.norm(cp - g_xy)) for cp in cube_pos]
+        ci = int(np.argmin(dists))
+        if dists[ci] >= 0.065:
+            unmatched_grasps += 1
+            continue
+        cube_pos[ci] = r_xy.copy()
+        if M > 0:
+            s_dists = [float(np.linalg.norm(s - r_xy)) for s in slots]
+            si = int(np.argmin(s_dists))
+            if s_dists[si] < 0.048:
+                cube_visits[ci].append((ri, int(src_idx[ri]), si, r_xy.copy()))
 
-    def health(self) -> dict:
+    # Match exec_t0 target cube to its demo_t0 cube index
+    target_ci_demo = -1
+    cube_match_err = 9.9
+    if n_cubes > 0 and 0 <= target_cube_idx_ex < len(cubes_ex):
+        ex_xy = np.asarray(cubes_ex[target_cube_idx_ex].xy, dtype=float)
+        dists_end = [float(np.linalg.norm(cp - ex_xy)) for cp in cube_pos]
+        target_ci_demo = int(np.argmin(dists_end))
+        cube_match_err = dists_end[target_ci_demo]
+        if cube_match_err > 0.08:
+            dists_0 = [float(np.linalg.norm(np.asarray(c.xy, dtype=float) - ex_xy)) for c in cubes0]
+            ci0 = int(np.argmin(dists_0))
+            if dists_0[ci0] < cube_match_err:
+                target_ci_demo, cube_match_err = ci0, dists_0[ci0]
+
+    visits = cube_visits[target_ci_demo] if 0 <= target_ci_demo < n_cubes else []
+    target_drop = None
+    if visits and req_ord is not None:
+        if req_ord > 0 and req_ord <= len(visits):
+            target_drop = visits[req_ord - 1]
+        elif req_ord < 0 and abs(req_ord) <= len(visits):
+            target_drop = visits[req_ord]
+    if target_drop is None and visits:
+        target_drop = visits[-1]
+
+    if target_drop is None or M == 0:
         return {
-            "started": len(self.slots) > 0,
-            "n_tracks": len(self.tracks),
-            "anchored": sum(1 for tr in self.tracks if tr.mode == "anchored"),
-            "bijection_ok": self.bijection_ok(),
-            "swap_events": self.swap_events,
-            "ambiguous_snaps": self.ambiguous_snaps,
-            "split_frames": self.split_frames,
-            "merges": self.ambiguous_snaps,
-            "max_unseen": max((tr.unseen for tr in self.tracks), default=0),
-            "tracks": {
-                tr.tid: {"unseen": tr.unseen, "lost": tr.mode != "anchored", "swaps": tr.swap_count, "amb": tr.ambiguous_events}
-                for tr in self.tracks
-            },
+            "slot_invariant": slot_invariant, "max_slot_diff_mm": round(max_slot_diff * 1000.0, 2),
+            "n_frames": N_s, "dt_med": round(dt_med, 2), "n_windows": 0, "n_swaps": 0,
+            "post_drop_windows_touching": 0, "ambiguous_windows": 0, "vlm_swap_calls": 0,
+            "unmatched_grasps": unmatched_grasps, "cube_match_err_mm": round(cube_match_err * 1000.0, 1),
+            "target_visits": [], "chosen_slot_ex": 0, "wall_s": round(time.time() - t_start_wall, 2),
         }
 
+    drop_k, t_drop, s_drop, drop_xy = target_drop
 
-# ---------------------------------------------------------------------------------------------------------
-# Video analysis (runs in build_plus)
-# ---------------------------------------------------------------------------------------------------------
-def extract_gripper_events(eefs: np.ndarray, grips: np.ndarray, src_indices: np.ndarray) -> list:
-    """Extract low-z GRASP and RELEASE events from sampled conditioning video EEF + gripper series."""
-    if len(grips) < 2:
-        return []
-    w = np.nanmean(grips, axis=1) if grips.ndim == 2 else grips.astype(float)
-    # Adaptive hysteresis around observed open/closed range (standard: open~0.04, cube grasp~0.020)
-    w_max = float(np.nanmax(w)) if np.isfinite(w).any() else 0.04
-    lo_thr = min(0.029, w_max * 0.72)
-    hi_thr = min(0.034, w_max * 0.85)
-    state = "open" if w[0] > lo_thr else "closed"
-    events = []
-    for k in range(1, len(w)):
-        if not np.isfinite(w[k]) or not np.all(np.isfinite(eefs[k, :3])):
+    # If resting slots shifted, run continuous tracker from drop_k to end
+    if not slot_invariant:
+        chosen_slot_ex = _solve_continuous_fallback(fds, depth_vid, src_idx, drop_k, drop_xy, slots_ex, z_thresh, z_hi_tgt)
+        return {
+            "slot_invariant": False, "max_slot_diff_mm": round(max_slot_diff * 1000.0, 2),
+            "n_frames": N_s, "dt_med": round(dt_med, 2), "n_windows": 0, "n_swaps": 0,
+            "post_drop_windows_touching": 0, "ambiguous_windows": 0, "vlm_swap_calls": 0,
+            "unmatched_grasps": unmatched_grasps, "cube_match_err_mm": round(cube_match_err * 1000.0, 1),
+            "target_visits": [{"ord": i + 1, "t": tv, "slot_then": si} for i, (_, tv, si, _) in enumerate(visits)],
+            "chosen_slot_ex": chosen_slot_ex, "wall_s": round(time.time() - t_start_wall, 2),
+        }
+
+    # 2. Scan ONLY frames from drop_k to N_s - 1! (Pre-drop swaps CANNOT affect where s_drop goes after t_drop!)
+    slot_uv = [fds.project(np.array([s[0], s[1], max(0.005, target_top_med)])) for s in slots]
+    scan_start = max(0, drop_k - 1)
+    L = N_s - scan_start
+    empty_mat = np.zeros((L, M), dtype=bool)
+    occ_mat = np.zeros((L, M), dtype=bool)
+    blobs_per_frame = [[] for _ in range(L)]
+    off_slot_any = np.zeros(L, dtype=bool)
+
+    for rel_k in range(L):
+        k = scan_start + rel_k
+        pts, valid = fds.xyz(depth_vid[k])
+        pz = pts[..., 2]
+        for i, (u, v) in enumerate(slot_uv):
+            if u < 0 or v < 0 or u >= fds.W or v >= fds.H:
+                occ_mat[rel_k, i] = True
+                continue
+            pv = valid[max(0, v - 3):v + 4, max(0, u - 3):u + 4]
+            if not pv.any():
+                occ_mat[rel_k, i] = True
+                continue
+            med_z = float(np.median(pz[max(0, v - 3):v + 4, max(0, u - 3):u + 4][pv]))
+            if med_z < z_thresh:
+                empty_mat[rel_k, i] = True
+            elif med_z > z_hi_tgt:
+                occ_mat[rel_k, i] = True
+        if empty_mat[rel_k].any() or int(occ_mat[rel_k].sum()) >= 2:
+            blobs = fds.flat_blobs(pts, valid, z_lo=z_thresh, z_hi=z_hi_tgt)
+            blobs_per_frame[rel_k] = blobs
+            if not empty_mat[rel_k].any():
+                for bx, cnt in blobs:
+                    if cnt >= 35 and min(float(np.linalg.norm(bx - s)) for s in slots) > 0.036:
+                        off_slot_any[rel_k] = True
+                        break
+
+    sub_src = src_idx[scan_start:]
+    if dt_med <= 3.0:
+        for i in range(M):
+            for rk in range(1, L - 1):
+                if not empty_mat[rk, i] and empty_mat[rk - 1, i] and empty_mat[rk + 1, i]:
+                    if sub_src[rk + 1] - sub_src[rk - 1] <= 6:
+                        empty_mat[rk, i] = True
+
+    active_signal = empty_mat.any(axis=1) | off_slot_any
+    lbl, n_raw_win = ndimage.label(active_signal)
+    raw_windows = []
+    for w in range(1, n_raw_win + 1):
+        idxs = np.where(lbl == w)[0]
+        if len(idxs) == 0:
             continue
-        if state == "open" and w[k] < lo_thr:
-            state = "closed"
-            events.append({"k": k, "src": int(src_indices[k]), "kind": "GRASP", "eef": eefs[k, :3].copy(), "w": float(w[k])})
-        elif state == "closed" and w[k] > hi_thr:
-            state = "open"
-            events.append({"k": k, "src": int(src_indices[k]), "kind": "RELEASE", "eef": eefs[k, :3].copy(), "w": float(w[k])})
-    return events
-
-
-def analyze_video_evidence(ctx, sheet: Optional[asr.AnswerSheet], variant: str = "plus") -> dict:
-    """Run geometry-first video analysis, tracking, placement extraction, evidence checks, and optional model calls."""
-    t0 = time.time()
-    log = ctx.log
-    parsed = parse_instruction(ctx.instruction)
-    want_ord = parsed["ordinal"]
-    want_color = parsed["color"]
-
-    npz = np.load(ctx.dump / "demo.npz")
-    rgbs = npz["rgb"]              # (M, H, W, 3), last frame is reset (exec start)
-    depths = npz["depth"]          # (M, H, W)
-    eefs = npz["eef"]              # (M, 6)
-    grips = npz["gripper"]         # (M, 2)
-    joints = npz["joints"]         # (M, 7)
-    src_idx = npz["src_index"] if "src_index" in npz else np.arange(len(rgbs))
-    M = len(rgbs)
-    n_vid = max(0, M - 1)          # index M-1 is the first execution frame (reset)
-
-    E = np.asarray(ctx.reset["extrinsic"], dtype=float)
-    K = np.asarray(ctx.reset["intrinsics"], dtype=float) if ctx.reset.get("intrinsics") is not None else pg.K_DEFAULT
-
-    # Fix monotonic source index for tracker dt calculation (reset frame may have src_index=0)
-    mono_src = np.asarray(src_idx, dtype=int).copy()
-    for i in range(1, M):
-        if mono_src[i] <= mono_src[i - 1]:
-            mono_src[i] = mono_src[i - 1] + 1
-
-    # Detect objects at t=0 (video start) and t=M-1 (execution start)
-    def make_fr(idx):
-        return pg.Frame(
-            rgb=rgbs[idx], depth=depths[idx], extrinsic=E, K=K,
-            q=joints[idx] if np.all(np.isfinite(joints[idx])) else None,
-            eef=eefs[idx, :3] if np.all(np.isfinite(eefs[idx, :3])) else None,
-            finger=float(np.nanmean(grips[idx])) if np.isfinite(grips[idx]).any() else 0.04,
-            cam="front", step=idx,
-        )
-
-    cls_init = detect_scene_vpo(make_fr(0), white_balance=True)
-    bxy0 = cls_init["buttons"][0].xy if cls_init["buttons"] else None
-    cls_init_raw = detect_scene_vpo(make_fr(0), white_balance=False, button_xy=bxy0)
-    cls_exec = detect_scene_vpo(make_fr(M - 1), white_balance=True, button_xy=bxy0)
-    cls_exec_raw = detect_scene_vpo(make_fr(M - 1), white_balance=False, button_xy=bxy0)
-
-    plane = cls_exec["plane"] if cls_exec["plane"] is not None else cls_init["plane"]
-    if plane is None:
-        plane = (0.0, 0.0, 0.0)
-
-    # Calibrate target height range and area from detected targets (adapts to 5mm original & 8mm Plus!)
-    all_init_targs = cls_init["targets"] if len(cls_init["targets"]) >= len(cls_exec["targets"]) else cls_exec["targets"]
-    if all_init_targs:
-        med_top = float(np.median([o.top for o in all_init_targs]))
-        med_area = float(np.median([o.area for o in all_init_targs]))
-    else:
-        med_top, med_area = 0.008, 0.0050
-    h_range = (max(0.0024, 0.40 * med_top), max(0.0155, 1.85 * med_top))
-    min_area = max(0.0014, 0.34 * med_area)
-
-    # Button coordinate (from init or exec)
-    btn_xy = None
-    if cls_exec["buttons"]:
-        btn_xy = np.asarray(cls_exec["buttons"][0].xy, dtype=float)
-    elif cls_init["buttons"]:
-        btn_xy = np.asarray(cls_init["buttons"][0].xy, dtype=float)
-
-    # Multi-frame initial slot check: if t=0 missed a target due to arm/occlusion, fill from t=1..2 or exec
-    init_slots = [np.asarray(o.xy, dtype=float) for o in cls_init["targets"]]
-    if len(cls_exec["targets"]) > len(init_slots):
-        for o in cls_exec["targets"]:
-            if not any(float(np.linalg.norm(np.asarray(o.xy) - s)) < 0.04 for s in init_slots):
-                init_slots.append(np.asarray(o.xy, dtype=float))
-
-    # Run occlusion-aware slot-anchored tracker across ALL M frames (video + first execution frame)
-    tracker = SlotTargetTracker(init_slots)
-    for k in range(M):
-        q_k = joints[k] if np.all(np.isfinite(joints[k])) else None
-        eef_k = eefs[k, :3] if np.all(np.isfinite(eefs[k, :3])) else None
-        fin_k = float(np.nanmean(grips[k])) if np.isfinite(grips[k]).any() else 0.04
-        dets, sstat, had_split = fast_detect_targets(
-            depths[k], E, K, plane, q_k, eef_k, fin_k, tracker.slots,
-            button_xy=btn_xy, h_range=h_range, min_area=min_area, expected_area=med_area,
-        )
-        tracker.step(int(mono_src[k]), dets, sstat, had_split=had_split)
-
-    t_track = time.time() - t0
-    log(f"vpo track: {M} frames in {t_track:.2f}s, N={len(init_slots)} targets, "
-        f"bijection={tracker.bijection_ok()}, swaps={tracker.swap_events}, amb={tracker.ambiguous_snaps}")
-
-    # Identify cubes at t=0 and t=M-1 (execution)
-    exec_cubes = cls_exec["cubes"]
-    init_cubes = cls_init["cubes"]
-    ladder = retry.FallbackLadder(log=log)
-    use_model = (variant != "no_model") and (sheet is not None)
-
-    # Track cube grasp/release events across the video first so we know which cube(s) actually moved!
-    cube_tracks = [{"id": i, "xy": np.asarray(o.xy, dtype=float).copy(), "obj": o, "first_grasp_k": None} for i, o in enumerate(init_cubes)]
-    v_events = extract_gripper_events(eefs[:n_vid], grips[:n_vid], mono_src[:n_vid])
-    placements_by_cube: dict[int, list] = {i: [] for i in range(len(cube_tracks))}
-    all_placements = []
-    held_cid = None
-
-    for ev in v_events:
-        p = ev["eef"]
-        if p[2] > 0.085:
+        if not empty_mat[idxs].any() and len(idxs) < 2:
             continue
-        if btn_xy is not None and float(np.linalg.norm(p[:2] - btn_xy)) < 0.055:
+        raw_windows.extend(_split_long_window(idxs, sub_src, empty_mat, M))
+
+    # 3. Track ONLY `cur_slot` forward from `s_drop` through post-drop swap windows!
+    cur_slot = s_drop
+    touching_windows = 0
+    total_swaps_after_drop = 0
+    ambiguous_touching = 0
+    vlm_swap_calls = 0
+    trace_hops = [{"t": t_drop, "slot": s_drop, "how": "drop"}]
+
+    for idxs in raw_windows:
+        t_first, t_last = int(sub_src[idxs[0]]), int(sub_src[idxs[-1]])
+        t_mid = 0.5 * (t_first + t_last)
+        if t_mid <= t_drop:
             continue
-        if ev["kind"] == "GRASP":
-            if cube_tracks:
-                best_c = min(cube_tracks, key=lambda ct: float(np.linalg.norm(ct["xy"] - p[:2])))
-                dc = float(np.linalg.norm(best_c["xy"] - p[:2]))
-                held_cid = best_c["id"] if dc < 0.075 else None
-                if held_cid is not None and cube_tracks[held_cid]["first_grasp_k"] is None:
-                    cube_tracks[held_cid]["first_grasp_k"] = ev["k"]
-        elif ev["kind"] == "RELEASE":
-            if held_cid is not None:
-                cube_tracks[held_cid]["xy"] = p[:2].copy()
-            if len(tracker.tracks) > 0:
-                dists = [(tr.tid, float(np.linalg.norm(tracker.pos_at(tr.tid, ev["src"]) - p[:2]))) for tr in tracker.tracks]
-                tid, dt = min(dists, key=lambda x: x[1])
-                if dt < 0.068:
-                    rec = {"k": ev["k"], "src": ev["src"], "cid": held_cid, "tid": tid, "xy": p[:2].copy(), "dist": dt}
-                    all_placements.append(rec)
-                    if held_cid is not None:
-                        placements_by_cube[held_cid].append(rec)
-            held_cid = None
+        if dt_med <= 2.5 and (t_last - t_first) < 5:
+            continue
+        min_hits = 1 if dt_med >= 4.0 else max(1, int(round(5.0 / dt_med)))
+        active = [i for i in range(M) if empty_mat[idxs, i].sum() >= min_hits]
+        occ_cands = [i for i in range(M) if i not in active and occ_mat[idxs, i].mean() > 0.30]
 
-    active_cids = [cid for cid, seq in placements_by_cube.items() if len(seq) > 0]
-    active_exec_idxs = []
-    for cid in active_cids:
-        if exec_cubes:
-            ei = int(np.argmin([float(np.linalg.norm(np.asarray(c.xy) - cube_tracks[cid]["xy"])) for c in exec_cubes]))
-            if float(np.linalg.norm(np.asarray(exec_cubes[ei].xy) - cube_tracks[cid]["xy"])) < 0.08:
-                active_exec_idxs.append((cid, ei))
+        # Skip any swap window that does NOT involve `cur_slot`!
+        if cur_slot not in active and cur_slot not in occ_cands:
+            continue
 
-    # 1) Select target cube at execution start (colour evidence + video-activity evidence + AnswerSheet fallback)
-    cube_idx, cube_scores, cube_checks = select_target_cube(exec_cubes, cls_exec_raw["cubes"], want_color)
-    moved_hint_idx = active_exec_idxs[0][1] if len(active_exec_idxs) == 1 else None
-    cube_ev = evc.Evidence(cube_idx, *cube_checks)
-    if cube_ev.uncertain:
-        log(f"vpo cube uncertain: {cube_ev.reasons}; scores={cube_scores}, active_exec_idxs={active_exec_idxs}")
+        # Fast-path: if `cur_slot` is in occ_cands ONLY and `active` already has an even count >=2 with NO extra blobs:
+        # Wait: still verify if `cur_slot` actually moved (only if len(active) is odd, or empty active + off_slot)!
+        if cur_slot not in active and (len(active) % 2 == 0 and len(active) >= 2):
+            # All emptied slots form complete pairs; cur_slot stayed stationary under arm/cube!
+            continue
 
-    def ask_cube():
-        if not use_model or not exec_cubes:
-            return asr.Answer(False, reason="model disabled or no cubes")
-        keys = [("start of video", rgbs[0])]
-        for cid, ei in active_exec_idxs[:2]:
-            gk = cube_tracks[cid]["first_grasp_k"]
-            if gk is not None:
-                keys.append((f"robot grasps cube (now candidate {exec_cubes[ei].id})", rgbs[max(0, min(n_vid - 1, gk))]))
-        hint_id = exec_cubes[moved_hint_idx].id if moved_hint_idx is not None else (exec_cubes[cube_idx].id if cube_idx is not None else "none")
-        q_txt = (
-            f"Instruction: {ctx.instruction}\n"
-            f"Which single numbered cube is the cube that should be picked up and placed? "
-            f"Note: only a cube that was placed on targets in the video can be the target cube."
+        touching_windows += 1
+        i0, i1 = max(0, int(idxs[0]) - 1), min(L - 1, int(idxs[-1]) + 1)
+        rel_win = list(range(i0, i1 + 1))
+        abs_win = [scan_start + rk for rk in rel_win]
+        ts_win = [int(sub_src[rk]) for rk in rel_win]
+        win_blobs = []
+        for rk in rel_win:
+            if blobs_per_frame[rk]:
+                win_blobs.append(blobs_per_frame[rk])
+            else:
+                pts, valid = fds.xyz(depth_vid[scan_start + rk])
+                win_blobs.append(fds.flat_blobs(pts, valid, z_lo=z_thresh, z_hi=z_hi_tgt))
+
+        static_obs = list(fixtures_xy or []) + [np.asarray(c.xy, dtype=float) for c in cubes_ex]
+        cand_perms = []
+        moving_only_blobs = None
+        if len(active) == 0 and len(occ_cands) >= 2 and (t_last - t_first) >= 12:
+            moving_only_blobs = [
+                [
+                    (bx, cnt) for bx, cnt in fb
+                    if cnt >= 55
+                    and (not static_obs or min(float(np.linalg.norm(bx - sx)) for sx in static_obs) > 0.055)
+                    and min(float(np.linalg.norm(bx - sl)) for sl in slots) > 0.035
+                ]
+                for fb in win_blobs
+            ]
+            if sum(1 for mb in moving_only_blobs if mb) >= 2:
+                for a, b in itertools.combinations(occ_cands, 2):
+                    cand_perms.append(([(a, b), (b, a)], "occ_pair"))
+        elif len(active) % 2 == 0 and len(active) >= 2:
+            for m in _all_perfect_matchings(active):
+                cand_perms.append((_matching_to_edges(m), "pairs"))
+        elif len(active) % 2 == 1:
+            pool = occ_cands if occ_cands else [i for i in range(M) if i not in active]
+            for oc in pool:
+                for m in _all_perfect_matchings(active + [oc]):
+                    cand_perms.append((_matching_to_edges(m), "pairs+occ"))
+            if len(active) == 3:
+                for cyc in _three_cycles(active):
+                    cand_perms.append((cyc, "3cycle"))
+
+        if not cand_perms:
+            continue
+
+        scored = []
+        for edges, kind in cand_perms:
+            blobs_use = moving_only_blobs if (kind == "occ_pair" and moving_only_blobs is not None) else win_blobs
+            tot, p2o, o2p = score_permutation_opt(edges, blobs_use, slots, ts_win, t_first, t_last,
+                                                  allow_straight=False, static_xy=static_obs)
+            if kind == "occ_pair" and (p2o > 0.025 or o2p > 0.025):
+                continue
+            scored.append((tot, p2o, o2p, edges, kind))
+        if scored and min(x[0] for x in scored) > 0.045:
+            scored = []
+            for edges, kind in cand_perms:
+                blobs_use = moving_only_blobs if (kind == "occ_pair" and moving_only_blobs is not None) else win_blobs
+                tot, p2o, o2p = score_permutation_opt(edges, blobs_use, slots, ts_win, t_first, t_last,
+                                                      allow_straight=True, static_xy=static_obs)
+                if kind == "occ_pair" and (p2o > 0.025 or o2p > 0.025):
+                    continue
+                scored.append((tot, p2o, o2p, edges, kind))
+        if not scored:
+            continue
+        scored.sort(key=lambda x: x[0])
+        best_tot, _, _, best_edges, best_kind = scored[0]
+        # Compute margin specifically between top-2 candidates that send `cur_slot` to DIFFERENT destinations!
+        def _dest_of(edges, s):
+            for a, b in edges:
+                if a == s:
+                    return b
+            return s
+        best_dst = _dest_of(best_edges, cur_slot)
+        alt_costs = [x[0] for x in scored[1:] if _dest_of(x[3], cur_slot) != best_dst]
+        margin = (min(alt_costs) - best_tot) if alt_costs else 9.9
+        how = "evidence"
+
+        # High-effort VLM check when 3D depth trajectory is genuinely uncertain, occluded, or coarsely sampled
+        need_vlm = bool(alt_costs) and (
+            margin < 0.022
+            or (best_tot > 0.085 and margin < 0.045)
+            or (cur_slot not in active and margin < 0.040)
+            or (dt_med >= 7.5 and len(active) >= 4 and margin < 0.045)
         )
-        ans = sheet.ask(
-            q_txt, candidates=exec_cubes, current=rgbs[M - 1], keys=keys,
-            hint=f"candidate id {hint_id} (moved_in_video={[exec_cubes[ei].id for _, ei in active_exec_idxs]}, colour_scores={cube_scores})",
-            n_answers=1, mark_keys=False, blends=False, crops=1, tag="cube_bind",
-        )
-        _sync_sheet_calls(ctx, sheet)
-        return ans
+        if need_vlm:
+            ambiguous_touching += 1
+            if sheet is not None and vlm_swap_calls < 5:
+                vlm_edges = _vlm_verify_swap_window(
+                    sheet, rgb_vid, src_idx, abs_win, slots, slot_uv,
+                    active, occ_cands, max(1, len(best_edges) // 2), focus_slot=cur_slot, log=log,
+                )
+                vlm_swap_calls += 1
+                if vlm_edges is not None:
+                    best_dst = _dest_of(vlm_edges, cur_slot)
+                    how = "model"
 
-    heur_idx = moved_hint_idx if moved_hint_idx is not None else cube_idx
-    cube_dec = ladder.decide(
-        "target_cube", needs_memory=True, evidence=cube_ev,
-        ask=ask_cube if use_model else None,
-        heuristic=(lambda: heur_idx) if heur_idx is not None else None,
-        heuristic_keeps_memory=(moved_hint_idx is not None),
-        memory_guess=heur_idx if heur_idx is not None else (0 if exec_cubes else None),
-    )
-    if cube_dec.route == "model" and isinstance(cube_dec.value, list) and cube_dec.value:
-        cid_ans = cube_dec.value[0]
-        chosen_exec_cube_idx = next((i for i, c in enumerate(exec_cubes) if c.id == cid_ans), heur_idx)
-    else:
-        chosen_exec_cube_idx = cube_dec.value
-    chosen_exec_cube = exec_cubes[chosen_exec_cube_idx] if (chosen_exec_cube_idx is not None and chosen_exec_cube_idx < len(exec_cubes)) else None
-
-    # Match chosen_exec_cube back to its tracked cube id (by final xy proximity after video!)
-    chosen_cid = None
-    if chosen_exec_cube is not None and cube_tracks:
-        best_ct = min(cube_tracks, key=lambda ct: float(np.linalg.norm(ct["xy"] - np.asarray(chosen_exec_cube.xy))))
-        if float(np.linalg.norm(best_ct["xy"] - np.asarray(chosen_exec_cube.xy))) < 0.08:
-            chosen_cid = best_ct["id"]
-    if chosen_cid is None and cube_tracks:
-        # Fallback: match by color among init_cubes
-        ci0, _, _ = select_target_cube(init_cubes, cls_init_raw["cubes"], want_color)
-        chosen_cid = ci0
-
-    # Select placement sequence for the requested cube
-    cube_seq = placements_by_cube.get(chosen_cid, []) if chosen_cid is not None else []
-    # Fallback: if cube_seq is empty (e.g. cube moved/occluded at t=0), use all_placements if only one cube moved
-    if not cube_seq and len(active_cids) == 1:
-        chosen_cid = active_cids[0]
-        cube_seq = placements_by_cube[chosen_cid]
-
-    log(f"vpo sequence: parsed={parsed}, chosen_cid={chosen_cid}, active_cids={active_cids}, "
-        f"seq_tids={[r['tid'] for r in cube_seq]}, all_len={len(all_placements)}")
-
-    # Resolve the ordinal target track
-    pred_tid = None
-    ord_ok = False
-    ord_reason = []
-    if want_ord is None:
-        ord_reason.append("ordinal not parsed from instruction")
-    elif not cube_seq:
-        ord_reason.append("no placements found for target cube")
-    else:
-        idx0 = (want_ord - 1) if want_ord > 0 else (len(cube_seq) + want_ord)
-        if 0 <= idx0 < len(cube_seq):
-            pred_tid = cube_seq[idx0]["tid"]
-            ord_ok = True
-        else:
-            ord_reason.append(f"ordinal {want_ord} out of range for {len(cube_seq)} placements")
-
-    # Map pred_tid to execution-frame detected target GeoObject (for AnswerSheet candidate IDs)
-    exec_targets = cls_exec["targets"]
-    pred_exec_target_idx = None
-    if pred_tid is not None and exec_targets:
-        tr_xy = tracker.tracks[pred_tid].pos
-        pred_exec_target_idx = int(np.argmin([float(np.linalg.norm(np.asarray(o.xy) - tr_xy)) for o in exec_targets]))
-        d_snap = float(np.linalg.norm(np.asarray(exec_targets[pred_exec_target_idx].xy) - tr_xy))
-    else:
-        d_snap = 9.9
-
-    # Evidence self-checks on target decision
-    h_tr = tracker.health()
-    # Remember SKILL.md Section 4: stills model cannot follow many swaps of look-alikes, so only treat
-    # tracker health as uncertain if bijection failed, snap failed, target track had an ambiguous snap,
-    # or ordinal/count failed!
-    target_track_amb = bool(pred_tid is not None and tracker.tracks[pred_tid].ambiguous_events > 0)
-    target_checks = [
-        (ord_ok, ord_reason),
-        (len(exec_targets) >= 2, [] if len(exec_targets) >= 2 else [f"too few exec targets ({len(exec_targets)})"]),
-        (h_tr["bijection_ok"], [] if h_tr["bijection_ok"] else [f"tracker bijection failed ({h_tr['anchored']}/{h_tr['n_tracks']})"]),
-        (d_snap < 0.045, [] if d_snap < 0.045 else [f"tracked target far from exec target (d={d_snap:.3f}m)"]),
-        (not target_track_amb, [] if not target_track_amb else ["ambiguous swap snap on target track"]),
-    ]
-    target_ev = evc.Evidence(pred_exec_target_idx, *target_checks)
-
-    # Decide target with FallbackLadder (needs_memory=True!)
-    def ask_target():
-        if not use_model or not exec_targets:
-            return None
-        # Build key frames around the cube's placements + final video frame
-        keys = []
-        if cube_seq:
-            for pi, rec in enumerate(cube_seq[:4], start=1):
-                k_f = max(0, min(n_vid - 1, rec["k"]))
-                keys.append((f"placement #{pi} (frame {rec['src']})", rgbs[k_f]))
-        elif all_placements:
-            for pi, rec in enumerate(all_placements[:4], start=1):
-                k_f = max(0, min(n_vid - 1, rec["k"]))
-                keys.append((f"placement #{pi} (frame {rec['src']})", rgbs[k_f]))
-        else:
-            for ki in asr.pick_key_frames(n_vid, [], max_frames=4):
-                keys.append((f"video frame {ki}", rgbs[ki]))
-        moved = tracker.swap_events > 0
-        hint_id = exec_targets[pred_exec_target_idx].id if pred_exec_target_idx is not None else "none"
-        q_txt = (
-            f"Instruction: {ctx.instruction}\n"
-            f"The numbered circular pads are the current placement targets on the table. "
-            f"Which single numbered target should the cube be placed on?"
-        )
-        ans = sheet.ask(
-            q_txt, candidates=exec_targets, current=rgbs[M - 1], keys=keys,
-            hint=f"tracker estimate: id {hint_id} (swaps={tracker.swap_events}, seq_len={len(cube_seq)})",
-            n_answers=1, mark_keys=(not moved), blends=(not moved), crops=1, tag="target_bind",
-        )
-        _sync_sheet_calls(ctx, sheet)
-        return ans
-
-    target_dec = ladder.decide(
-        "target_pad", needs_memory=True, evidence=target_ev,
-        ask=ask_target if use_model else None,
-        heuristic=(lambda: pred_exec_target_idx) if pred_exec_target_idx is not None else None,
-        heuristic_keeps_memory=True,
-        memory_guess=pred_exec_target_idx if pred_exec_target_idx is not None else (0 if exec_targets else None),
-    )
-    if target_dec.route == "model" and isinstance(target_dec.value, list) and target_dec.value:
-        tid_ans = target_dec.value[0]
-        final_t_idx = next((i for i, ob in enumerate(exec_targets) if ob.id == tid_ans), pred_exec_target_idx)
-    else:
-        final_t_idx = target_dec.value
-    if final_t_idx is None or final_t_idx >= len(exec_targets):
-        raise RuntimeError("no target pad resolved")
-
-    target_xy = np.asarray(exec_targets[final_t_idx].xy, dtype=float).copy()
-    # Find which tracker tid corresponds to this final_t_idx (in case model overrode pred_tid)
-    final_tid = int(np.argmin([float(np.linalg.norm(tr.pos - target_xy)) for tr in tracker.tracks])) if tracker.tracks else 0
-
-    if chosen_exec_cube is None:
-        raise RuntimeError("no target cube resolved")
-    cube_xy = np.asarray(chosen_exec_cube.xy, dtype=float).copy()
-    cube_top = float(chosen_exec_cube.top)
-    other_cubes_xy = [np.asarray(c.xy, dtype=float).copy() for i, c in enumerate(exec_cubes) if i != chosen_exec_cube_idx]
-    other_targets_xy = [np.asarray(t.xy, dtype=float).copy() for i, t in enumerate(exec_targets) if i != final_t_idx]
+        total_swaps_after_drop += max(1, len(best_edges) // 2)
+        if best_dst != cur_slot:
+            trace_hops.append({"t0": t_first, "t1": t_last, "from": cur_slot, "to": best_dst,
+                               "cost": round(best_tot, 4), "margin": round(margin, 4), "how": how})
+            cur_slot = best_dst
 
     return {
-        "parsed": parsed,
-        "plane": plane,
-        "E": E,
-        "K": K,
-        "h_range": h_range,
-        "min_area": min_area,
-        "med_area": med_area,
-        "btn_xy": btn_xy,
-        "cube_xy": cube_xy,
-        "cube_top": cube_top,
-        "cube_color": want_color or chosen_exec_cube.colour.get("name", ""),
-        "other_cubes_xy": other_cubes_xy,
-        "target_xy": target_xy,
-        "other_targets_xy": other_targets_xy,
-        "exec_targets": exec_targets,
-        "tracker": tracker,
-        "target_tid": final_tid,
-        "ladder": ladder,
-        "cube_dec": cube_dec,
-        "target_dec": target_dec,
-        "tracker_health": h_tr,
-        "seq_len": len(cube_seq),
-        "t_analyze_s": round(time.time() - t0, 2),
+        "slot_invariant": True,
+        "max_slot_diff_mm": round(max_slot_diff * 1000.0, 2),
+        "n_frames": N_s,
+        "dt_med": round(dt_med, 2),
+        "n_windows": len(raw_windows),
+        "n_swaps": total_swaps_after_drop,
+        "post_drop_windows_touching": touching_windows,
+        "ambiguous_windows": ambiguous_touching,
+        "vlm_swap_calls": vlm_swap_calls,
+        "unmatched_grasps": unmatched_grasps,
+        "cube_match_err_mm": round(cube_match_err * 1000.0, 1),
+        "target_ci_demo": target_ci_demo,
+        "target_visits": [{"ord": i + 1, "t": tv, "slot_then": si} for i, (_, tv, si, _) in enumerate(visits)],
+        "trace_hops": trace_hops,
+        "chosen_slot_ex": cur_slot,
+        "wall_s": round(time.time() - t_start_wall, 2),
     }
 
 
-def _sync_sheet_calls(ctx, sheet: asr.AnswerSheet):
-    """Mirror AnswerSheet calls into ctx.calls so record.json captures every model call."""
-    if sheet is None:
-        return
-    already = sum(1 for c in ctx.calls if c.get("kind", "").startswith("sheet:"))
-    for rec in sheet.records[already:]:
-        ctx.calls.append({
-            "kind": f"sheet:{rec.get('tag', 'ask')}",
-            "latency_s": rec.get("latency", 0.0),
-            "usage": rec.get("usage", {}),
-            "ok": rec.get("out") is not None,
-            "error": rec.get("error"),
-        })
-
-
-# ---------------------------------------------------------------------------------------------------------
-# Runtime Premises (checked every step without model calls)
-# ---------------------------------------------------------------------------------------------------------
-class TargetStillThere(Premise):
-    """Premise: the chosen target pad is still at its tracked xy (resolves execution swaps without model calls!)."""
-    name = "target_still_there"
+# -----------------------------------------------------------------------------------------------
+# Runtime Premises (checked every control step, zero model calls while OK)
+# -----------------------------------------------------------------------------------------------
+class TargetCubePresent(pr.Premise):
+    name = "target_cube_present"
     cost = 0
-    stale_after = 65
 
-    def __init__(self, field_ref: "VPOField"):
-        self.f = field_ref
-        self._last_motion_step = -100
-        self._prev_pos = None
+    def __init__(self, field_obj: "VPOField"):
+        self.f = field_obj
+        self._missing_run = 0
 
-    def check(self, o, step: int) -> Check:
-        # Once already released / retreating, target motion no longer matters
-        if self.f.phase in ("release_dwell", "retreat_up", "done"):
-            return Check(OK)
-        # Keep live tracker running on EVERY execution step (cheap ~5ms)
-        dets, sstat, had_split = fast_detect_targets(
-            o.depth, o.extrinsic, self.f.K, self.f.plane, o.q, o.p, o.finger,
-            self.f.live_tracker.slots, button_xy=self.f.btn_xy,
-            h_range=self.f.h_range, min_area=self.f.min_area, expected_area=self.f.med_area,
-        )
-        self.f.live_tracker.step(self.f.live_t0 + step + 1, dets, sstat, had_split=had_split)
+    def check(self, obs, step: int) -> pr.Check:
+        if self.f.stage_name() != "pick" or step % 5 != 0:
+            return pr.Check(pr.OK)
+        if float(np.linalg.norm(obs.p[:2] - self.f.cube_xy)) < 0.09 and obs.p[2] < 0.16:
+            self._missing_run = 0
+            return pr.Check(pr.UNKNOWN, "gripper near cube")
+        pts, valid = self.f.fds.xyz(obs.depth)
+        u, v = self.f.fds.project(np.array([self.f.cube_xy[0], self.f.cube_xy[1], 0.035]))
+        if u < 3 or v < 3 or u >= self.f.fds.W - 3 or v >= self.f.fds.H - 3:
+            return pr.Check(pr.UNKNOWN, "cube out of view")
+        pv = valid[v - 4:v + 5, u - 4:u + 5]
+        if not pv.any():
+            return pr.Check(pr.UNKNOWN, "invalid depth")
+        z_max = float(np.percentile(pts[v - 4:v + 5, u - 4:u + 5, 2][pv], 85))
+        if z_max >= 0.022:
+            self._missing_run = 0
+            return pr.Check(pr.OK)
+        self._missing_run += 1
+        if self._missing_run >= 2:
+            return pr.Check(pr.BROKEN, f"cube missing at expected xy (z85={z_max*100:.1f}cm)")
+        return pr.Check(pr.OK)
 
-        tr = self.f.live_tracker.tracks[self.f.target_tid]
-        step_move = float(np.linalg.norm(tr.pos - self._prev_pos)) if self._prev_pos is not None else 0.0
-        self._prev_pos = tr.pos.copy()
-        disp = float(np.linalg.norm(tr.pos - self.f.target_xy))
-        if tr.mode == "moving":
-            self._last_motion_step = step
-            return Check(BROKEN, f"target track T{tr.tid} is moving (disp={disp:.3f}m)", {"pos": tr.pos.tolist()})
-        # While a window is already open, report OK once target settled so the window closes cleanly after  steps!
-        if self.f.monitor.win is not None:
-            if step_move > 0.005:
-                return Check(BROKEN, f"target track T{tr.tid} still moving (step={step_move:.3f}m)", {"pos": tr.pos.tolist()})
-            return Check(OK, "target settled at new spot")
-        if disp > 0.035:
-            self._last_motion_step = step
-            return Check(BROKEN, f"target track T{tr.tid} shifted to {tr.pos.round(3).tolist()} (disp={disp:.3f}m)",
-                         {"pos": tr.pos.tolist()})
-        # Also check visibility of our target's current slot
-        sid = tr.slot
-        if sid is not None and sid < len(sstat):
-            if sstat[sid] == "present":
-                return Check(OK)
-            if sstat[sid] == "occluded":
-                return Check(UNKNOWN, "target slot occluded by arm/cube")
-            return Check(BROKEN, f"target slot S{sid} observed empty")
-        return Check(UNKNOWN, "target slot unmapped")
-
-    def resolve(self, window) -> Optional[Resolution]:
-        """Resolve execution target motion directly from our live occlusion-aware tracker (0 model calls!)."""
-        lt = self.f.live_tracker
-        tr = lt.tracks[self.f.target_tid]
-        if tr.mode == "anchored" and lt.bijection_ok() and tr.ambiguous_events == 0:
-            new_xy = tr.pos.copy()
-            other_xys = [t.pos.copy() for t in lt.tracks if t.tid != tr.tid]
-            return Resolution(True, {"target_xy": new_xy.tolist(), "other_targets_xy": [x.tolist() for x in other_xys]},
-                              "evidence:live_tracker")
-        return None
-
-    def best_guess(self, window) -> Optional[Resolution]:
-        lt = self.f.live_tracker
-        tr = lt.tracks[self.f.target_tid]
-        other_xys = [t.pos.copy() for t in lt.tracks if t.tid != tr.tid]
-        return Resolution(True, {"target_xy": tr.pos.tolist(), "other_targets_xy": [x.tolist() for x in other_xys]},
-                          "best_guess:live_tracker")
-
-
-class CubeStillThere(Premise):
-    """Premise (active before grasp): the target cube is still near cube_xy."""
-    name = "cube_still_there"
-    cost = 1
-    stale_after = None
-
-    def __init__(self, field_ref: "VPOField"):
-        self.f = field_ref
-
-    def check(self, o, step: int) -> Check:
-        if self.f.phase not in ("approach_cube", "pick_cube", "pre_grasp_descent"):
-            return Check(OK)
-        # Only check every 4 steps (and when gripper is not right on top of the cube)
-        if float(np.linalg.norm(o.p[:2] - self.f.cube_xy)) < 0.085 and o.p[2] < 0.14:
-            return Check(UNKNOWN, "gripper near cube")
-        if step % 4 != 0:
-            return Check(OK)
-        # Fast depth check at cube_xy: is there a ~2.5-6cm object within 3.5cm of cube_xy?
-        P = pg.backproject(o.depth, o.extrinsic, self.f.K)
-        a, b, c = self.f.plane
-        h = P[..., 2] - (a * P[..., 0] + b * P[..., 1] + c)
-        dx = P[..., 0] - self.f.cube_xy[0]
-        dy = P[..., 1] - self.f.cube_xy[1]
-        near = np.isfinite(h) & (dx * dx + dy * dy <= 0.038 ** 2)
-        if not near.any():
-            return Check(UNKNOWN, "cube region unseen")
-        hs = h[near]
-        # Occluded by arm if high points (>0.07m) dominate
-        if float(np.mean(hs > 0.075)) > 0.35:
-            return Check(UNKNOWN, "cube occluded by arm")
-        if int(np.sum((hs >= 0.022) & (hs <= 0.065))) >= 6:
-            return Check(OK)
-        return Check(BROKEN, f"target cube not seen near {self.f.cube_xy.round(3).tolist()}")
-
-    def resolve(self, window) -> Optional[Resolution]:
+    def resolve(self, window: pr.Window) -> Optional[pr.Resolution]:
         if not window.frames:
             return None
-        _, o = window.frames[-1]
-        fr = pg.frame_from_obs(o, "front")
-        cls_wb = detect_scene_vpo(fr, white_balance=True, button_xy=self.f.btn_xy)
-        cls_raw = detect_scene_vpo(fr, white_balance=False, button_xy=self.f.btn_xy)
-        cubes_wb = cls_wb["cubes"]
-        cubes_raw = cls_raw["cubes"]
-        idx, _, checks = select_target_cube(cubes_wb, cubes_raw, self.f.cube_color)
-        ev = evc.Evidence(idx, *checks)
-        if ev.ok and idx is not None:
-            new_xy = np.asarray(cubes_wb[idx].xy).tolist()
-            others = [np.asarray(c.xy).tolist() for i, c in enumerate(cubes_wb) if i != idx]
-            return Resolution(True, {"cube_xy": new_xy, "other_cubes_xy": others}, "evidence:reperceive_cube")
-        return None
-
-    def best_guess(self, window) -> Optional[Resolution]:
-        if not window.frames:
-            return Resolution(True, {"cube_xy": self.f.cube_xy.tolist()}, "best_guess:stay")
-        _, o = window.frames[-1]
-        fr = pg.frame_from_obs(o, "front")
-        cubes = detect_scene_vpo(fr, white_balance=True, button_xy=self.f.btn_xy)["cubes"]
+        _, obs = window.frames[-1]
+        fr = pg.frame_from_obs(obs, "front")
+        _, _, cubes, _ = detect_scene_robust(fr, white_balance=True)
         if not cubes:
-            return Resolution(True, {"cube_xy": self.f.cube_xy.tolist()}, "best_guess:stay")
-        near = min(cubes, key=lambda c: float(np.linalg.norm(np.asarray(c.xy) - self.f.cube_xy)))
-        others = [np.asarray(c.xy).tolist() for c in cubes if c is not near]
-        return Resolution(True, {"cube_xy": np.asarray(near.xy).tolist(), "other_cubes_xy": others}, "best_guess:nearest_cube")
+            return None
+        cand_c = [c for c in cubes if all(float(np.linalg.norm(np.asarray(c.xy) - oc)) > 0.035 for oc in self.f.other_cubes)]
+        if not cand_c:
+            return None
+        best_c = max(cand_c, key=lambda c: color_match_score(c, self.f.cube_color) - 1.5 * float(np.linalg.norm(np.asarray(c.xy) - self.f.cube_xy)))
+        return pr.Resolution(True, np.asarray(best_c.xy, dtype=float).tolist(), "evidence:reperceive_cube")
 
 
-# ---------------------------------------------------------------------------------------------------------
-# Potential-field controller for VideoPlaceOrder
-# ---------------------------------------------------------------------------------------------------------
+class TargetSlotStationary(pr.Premise):
+    name = "target_slot_stationary"
+    cost = 1
+
+    def __init__(self, field_obj: "VPOField"):
+        self.f = field_obj
+        self._empty_run = 0
+
+    def check(self, obs, step: int) -> pr.Check:
+        if self.f.stage_name() in ("lower_place", "release_dwell", "retreat_up"):
+            return pr.Check(pr.OK)
+        if step % 2 != 0:
+            return pr.Check(pr.OK)
+        if float(np.linalg.norm(obs.p[:2] - self.f.target_xy)) < 0.09 and obs.p[2] < 0.22:
+            self._empty_run = 0
+            return pr.Check(pr.UNKNOWN, "gripper over target")
+        pts, valid = self.f.fds.xyz(obs.depth)
+        u, v = self.f.fds.project(np.array([self.f.target_xy[0], self.f.target_xy[1], 0.008]))
+        if u < 3 or v < 3 or u >= self.f.fds.W - 3 or v >= self.f.fds.H - 3:
+            return pr.Check(pr.UNKNOWN, "slot out of view")
+        pv = valid[v - 3:v + 4, u - 3:u + 4]
+        if not pv.any():
+            return pr.Check(pr.UNKNOWN, "invalid depth")
+        med_z = float(np.median(pts[v - 3:v + 4, u - 3:u + 4, 2][pv]))
+        if med_z > self.f.z_hi_tgt:
+            self._empty_run = 0
+            return pr.Check(pr.UNKNOWN, f"occluded(z={med_z*100:.1f}cm)")
+        if med_z < self.f.z_thresh:
+            self._empty_run += 1
+            if self._empty_run >= 2:
+                return pr.Check(pr.BROKEN, f"target slot emptied live (z={med_z*1000:.1f}mm)")
+            return pr.Check(pr.OK)
+        self._empty_run = 0
+        return pr.Check(pr.OK)
+
+    def resolve(self, window: pr.Window) -> Optional[pr.Resolution]:
+        if len(window.frames) < 2:
+            return None
+        # Primary: slot-vacancy matching (immune to late window opening after target already departed!)
+        slots = self.f.all_slots
+        if len(slots) >= 2:
+            cur_idx = int(np.argmin([float(np.linalg.norm(s - self.f.target_xy)) for s in slots]))
+            slot_uvs = [self.f.fds.project(np.array([s[0], s[1], 0.008])) for s in slots]
+            empty_counts = np.zeros(len(slots), dtype=int)
+            win_blobs = []
+            ts_win = []
+            for st, obs in window.frames:
+                pts, valid = self.f.fds.xyz(obs.depth)
+                pz = pts[..., 2]
+                for i, (u, v) in enumerate(slot_uvs):
+                    if 3 <= u < self.f.fds.W - 3 and 3 <= v < self.f.fds.H - 3:
+                        pv = valid[v - 3:v + 4, u - 3:u + 4]
+                        if pv.any() and float(np.median(pz[v - 3:v + 4, u - 3:u + 4][pv])) < self.f.z_thresh:
+                            empty_counts[i] += 1
+                win_blobs.append(self.f.fds.flat_blobs(pts, valid, z_lo=self.f.z_thresh, z_hi=self.f.z_hi_tgt))
+                ts_win.append(int(st))
+            other_emptied = [i for i in range(len(slots)) if i != cur_idx and empty_counts[i] >= 2]
+            if len(other_emptied) == 1:
+                dst = other_emptied[0]
+                return pr.Resolution(True, slots[dst].tolist(), "evidence:live_slot_vacancy_swap")
+            if len(other_emptied) > 1:
+                active = sorted(set(other_emptied) | {cur_idx})
+                if len(active) % 2 == 0:
+                    scored = []
+                    for m in _all_perfect_matchings(active):
+                        edges = _matching_to_edges(m)
+                        live_static = list(self.f.fixtures) + list(self.f.other_cubes) + [self.f.cube_xy]
+                        tot, _, _ = score_permutation_opt(edges, win_blobs, slots, ts_win, ts_win[0], ts_win[-1],
+                                                          static_xy=live_static)
+                        scored.append((tot, edges))
+                    if scored:
+                        scored.sort()
+                        for a, b in scored[0][1]:
+                            if a == cur_idx:
+                                return pr.Resolution(True, slots[b].tolist(), "evidence:live_multi_slot_swap")
+        # Fallback: continuous blob tracking (if target drifted to an off-slot location)
+        cur_xy = self.f.target_xy.copy()
+        vel = np.zeros(2)
+        last_t = window.frames[0][0]
+        for st, obs in window.frames:
+            pts, valid = self.f.fds.xyz(obs.depth)
+            blobs = self.f.fds.flat_blobs(pts, valid, z_lo=self.f.z_thresh, z_hi=self.f.z_hi_tgt)
+            if not blobs:
+                continue
+            dt = max(1, st - last_t)
+            pred = cur_xy + vel * min(dt, 6) * 0.6
+            best_b = min(blobs, key=lambda b: min(float(np.linalg.norm(b[0] - pred)), float(np.linalg.norm(b[0] - cur_xy))))
+            d = min(float(np.linalg.norm(best_b[0] - pred)), float(np.linalg.norm(best_b[0] - cur_xy)))
+            if d < 0.08:
+                vel = 0.5 * vel + 0.5 * (best_b[0] - cur_xy) / dt
+                cur_xy = best_b[0].copy()
+                last_t = st
+        if slots:
+            dists = [float(np.linalg.norm(s - cur_xy)) for s in slots]
+            j = int(np.argmin(dists))
+            if dists[j] < 0.045:
+                cur_xy = slots[j].copy()
+        if float(np.linalg.norm(cur_xy - self.f.target_xy)) > 0.025:
+            return pr.Resolution(True, cur_xy.tolist(), "evidence:live_track_target")
+        return pr.Resolution(True, self.f.target_xy.tolist(), "evidence:target_returned")
+
+    def best_guess(self, window: pr.Window) -> Optional[pr.Resolution]:
+        return pr.Resolution(True, self.f.target_xy.tolist(), "best_guess:keep_last_target", True)
+
+
+# -----------------------------------------------------------------------------------------------
+# 6-Stage Field Controller
+# -----------------------------------------------------------------------------------------------
 class VPOField:
-    """Staged potential-field controller for VideoPlaceOrder with live premise monitoring and Plus retreat."""
+    STAGES = ("pick", "lift_cube", "transport_place", "lower_place", "release_dwell", "retreat_up")
 
-    def __init__(self, ctx, ev: dict, sheet: Optional[asr.AnswerSheet], variant: str = "plus"):
+    def __init__(self, ctx, fds: FastDepthScene, cube_xy: np.ndarray, cube_color: str,
+                 target_xy: np.ndarray, all_slots: list[np.ndarray], other_cubes: list[np.ndarray],
+                 fixtures: list[np.ndarray], z_thresh: float, z_hi_tgt: float,
+                 sheet: Optional[AnswerSheet], compile_report: dict):
         self.ctx = ctx
-        self.log = ctx.log
+        self.fds = fds
+        self.cube_xy = np.asarray(cube_xy, dtype=float).copy()
+        self.cube_color = cube_color or "red"
+        self.target_xy = np.asarray(target_xy, dtype=float).copy()
+        self.all_slots = [np.asarray(s, dtype=float).copy() for s in all_slots]
+        self.other_cubes = [np.asarray(c, dtype=float).copy() for c in other_cubes]
+        self.fixtures = [np.asarray(f, dtype=float).copy() for f in fixtures]
+        self.z_thresh = z_thresh
+        self.z_hi_tgt = z_hi_tgt
         self.sheet = sheet
-        self.variant = variant
-        self.plane = ev["plane"]
-        self.K = ev["K"]
-        self.h_range = ev["h_range"]
-        self.min_area = ev["min_area"]
-        self.med_area = ev["med_area"]
-        self.btn_xy = ev["btn_xy"]
+        self.compile_report = compile_report
 
-        self.cube_xy = ev["cube_xy"].copy()
-        self.cube_top = float(ev["cube_top"])
-        self.cube_color = ev["cube_color"]
-        self.other_cubes_xy = [x.copy() for x in ev["other_cubes_xy"]]
-        self.target_xy = ev["target_xy"].copy()
-        self.other_targets_xy = [x.copy() for x in ev["other_targets_xy"]]
+        self.k = 0
+        self._changed = False
+        self._stage_step = 0
+        self._grasp_run = 0
+        self._slip_run = 0
+        self._open_run = 0
+        self._hover_steps = 0
+        self._nudge_count = 0
+        self._lower_stall = 0
+        self._last_z = None
+        self._last_finger = None
+        self._last_finger = None
+        self._reperceive_needed = False
+        self._pending_reperceive = False
 
-        self.live_tracker: SlotTargetTracker = ev["tracker"]
-        self.live_t0 = int(self.live_tracker.last_t)
-        self.target_tid = int(ev["target_tid"])
-        self.ladder: retry.FallbackLadder = ev["ladder"]
-        self.fail_counter = retry.FailureCounter(reperceive_after=2, give_up_after=5, log=ctx.log)
-
-        self.phase = "approach_cube"
-        self.phase_steps = 0
-        self.hover_steps = 0
-        self.grasp_hold_steps = 0
-        self.empty_close_steps = 0
-        self.retry_offset = np.zeros(2)
-        self.dwell_steps = 0
-        self.release_p = None
-        self.hover_triggers = 0
-        self.grasp_retries = 0
-        self.drop_recoveries = 0
-        self.place_fallback_triggers = 0
-        self.rebuilds = 0
-        self._changed = True
-        self._stage = None
-
-        self.monitor = PremiseMonitor(
-            [TargetStillThere(self), CubeStillThere(self)],
+        self.fc = FailureCounter(reperceive_after=2, give_up_after=5, log=ctx.log)
+        self.monitor = pr.PremiseMonitor(
+            [TargetCubePresent(self), TargetSlotStationary(self)],
             step_limit=ctx.step_limit,
-            reserve=int(ctx.opts.get("reserve_steps", 130)),
-            quiet=8,
-            quiet_max=55,
-            keep_every=2,
-            max_frames=120,
+            reserve=95,
+            quiet=6,
+            quiet_max=50,
             max_rebuilds=2,
-            rebuild=self._rebuild,
-            on_resolved=self._on_resolved,
+            on_resolved=self._on_premise_resolved,
             log=ctx.log,
             trace=ctx.trace,
         )
-        self._build_stage()
+        self._stages = self._make_stages()
 
-    # ---- fresh bumps per stage (NEVER share Bump objects between stages!)
-    def _pick_bumps(self) -> list:
+    def stage_name(self) -> str:
+        return self.STAGES[min(self.k, len(self.STAGES) - 1)]
+
+    def _fresh_bumps(self, include_non_target_slots: bool = False, ref_xy: Optional[np.ndarray] = None) -> list[Bump]:
+        ref = self.target_xy if (ref_xy is None and include_non_target_slots) else (self.cube_xy if ref_xy is None else ref_xy)
         bumps = []
-        for i, xy in enumerate(self.other_cubes_xy):
-            bumps.append(Bump(f"other_cube_{i}", np.array([xy[0], xy[1], 0.03]), np.array([0.045, 0.045, 0.065]), weight=1.5))
-        if self.btn_xy is not None:
-            bumps.append(Bump("button", np.array([self.btn_xy[0], self.btn_xy[1], 0.03]), np.array([0.055, 0.055, 0.065]), weight=1.5))
+        for i, xy in enumerate(self.other_cubes):
+            d = float(np.linalg.norm(xy - ref))
+            r_xy = float(np.clip(0.46 * d, 0.018, 0.045))
+            bumps.append(Bump(f"cube_{i}", np.array([xy[0], xy[1], 0.02]), np.array([r_xy, r_xy, 0.055])))
+        for i, xy in enumerate(self.fixtures):
+            d = float(np.linalg.norm(xy - ref))
+            r_xy = float(np.clip(0.52 * d, 0.024, 0.058))
+            bumps.append(Bump(f"fixture_{i}", np.array([xy[0], xy[1], 0.02]), np.array([r_xy, r_xy, 0.052])))
+        if include_non_target_slots:
+            for i, xy in enumerate(self.all_slots):
+                d = float(np.linalg.norm(xy - self.target_xy))
+                if d > 0.04:
+                    r_xy = float(np.clip(0.48 * d, 0.025, 0.052))
+                    bumps.append(Bump(f"wrong_slot_{i}", np.array([xy[0], xy[1], 0.01]), np.array([r_xy, r_xy, 0.050])))
         return bumps
 
-    def _place_bumps(self) -> list:
-        bumps = []
-        for i, xy in enumerate(self.other_targets_xy):
-            bumps.append(Bump(f"other_target_{i}", np.array([xy[0], xy[1], 0.02]), np.array([0.050, 0.050, 0.065]), weight=1.5))
-        for i, xy in enumerate(self.other_cubes_xy):
-            bumps.append(Bump(f"other_cube_{i}", np.array([xy[0], xy[1], 0.03]), np.array([0.042, 0.042, 0.065]), weight=1.5))
-        if self.btn_xy is not None:
-            bumps.append(Bump("button", np.array([self.btn_xy[0], self.btn_xy[1], 0.03]), np.array([0.055, 0.055, 0.065]), weight=1.5))
-        return bumps
+    def _pick_ws_radius(self) -> float:
+        if not self.other_cubes:
+            return 0.048
+        d_min = min(float(np.linalg.norm(self.cube_xy - oc)) for oc in self.other_cubes)
+        return float(np.clip(0.46 * d_min, 0.028, 0.046))
 
-    def _pick_prompt(self) -> str:
-        # Original RoboMME subgoal prompt pi0.5 was trained on!
-        return "pick up the cube"
+    def _make_stages(self) -> list[Stage]:
+        cx, cy = float(self.cube_xy[0]), float(self.cube_xy[1])
+        tx, ty = float(self.target_xy[0]), float(self.target_xy[1])
+        # Policy-native pi0.5 VideoPlaceOrder prompt (rotates to generic grasp affordance only after >=2 severe stalls)
+        if self._nudge_count == 2:
+            pick_prompt = "pick up the cube"
+        elif self._nudge_count >= 3:
+            pick_prompt = "watch the video carefully, then place the red cube on the first target it was previously placed on"
+        elif self.cube_color in ("red", "green", "blue"):
+            pick_prompt = f"watch the video carefully, then place the {self.cube_color} cube on the first target it was previously placed on"
+        else:
+            pick_prompt = f"pick up the {self.cube_color} cube and place it on the target, then press the button to stop"
+        place_prompt = pick_prompt
+        empty_ws = Workspace(np.array([tx, ty, 0.0]), radius=0.0, z_max=-1.0)
+        return [
+            Stage(
+                name="pick",
+                goal=np.array([cx, cy, 0.080]),
+                sigma=np.array([0.015, 0.015, 0.025]),
+                workspace=Workspace(np.array([cx, cy, 0.0]), radius=self._pick_ws_radius(), z_max=0.145, guard=0.35),
+                bumps=self._fresh_bumps(include_non_target_slots=False),
+                prompt=pick_prompt,
+                gripper=1.0,
+                transit_z=0.17,
+                floor_z=0.016,
+            ),
+            Stage(
+                name="lift_cube",
+                goal=np.array([cx, cy, 0.165]),
+                sigma=np.array([0.012, 0.012, 0.012]),
+                workspace=empty_ws,
+                bumps=self._fresh_bumps(include_non_target_slots=False),
+                prompt=place_prompt,
+                gripper=-1.0,
+                transit_z=0.175,
+                floor_z=0.018,
+            ),
+            Stage(
+                name="transport_place",
+                goal=np.array([tx, ty, 0.160]),
+                sigma=np.array([0.010, 0.010, 0.015]),
+                workspace=empty_ws,
+                bumps=self._fresh_bumps(include_non_target_slots=True),
+                prompt=place_prompt,
+                gripper=-1.0,
+                transit_z=0.175,
+                floor_z=0.040,
+            ),
+            Stage(
+                name="lower_place",
+                goal=np.array([tx, ty, 0.021]),
+                sigma=np.array([0.006, 0.006, 0.010]),
+                workspace=empty_ws,
+                bumps=self._fresh_bumps(include_non_target_slots=True),
+                prompt=place_prompt,
+                gripper=-1.0,
+                transit_z=0.165,
+                floor_z=0.017,
+            ),
+            Stage(
+                name="release_dwell",
+                goal=np.array([tx, ty, 0.023]),
+                sigma=np.array([0.008, 0.008, 0.008]),
+                workspace=empty_ws,
+                bumps=[],
+                prompt=place_prompt,
+                gripper=1.0,
+                transit_z=0.165,
+                floor_z=0.018,
+            ),
+            Stage(
+                name="retreat_up",
+                goal=np.array([tx, ty, 0.180]),
+                sigma=np.array([0.012, 0.012, 0.012]),
+                workspace=empty_ws,
+                bumps=[],
+                prompt=place_prompt,
+                gripper=1.0,
+                transit_z=0.185,
+                floor_z=0.018,
+            ),
+        ]
 
-    def _place_prompt(self) -> str:
-        return "place the cube onto the correct target"
+    def _on_premise_resolved(self, name: str, res: pr.Resolution):
+        if name == "target_cube_present" and res.decided and res.value is not None:
+            new_xy = np.asarray(res.value, dtype=float)[:2]
+            if float(np.linalg.norm(new_xy - self.cube_xy)) > 0.015:
+                self.ctx.log(f"  vpo premise updated cube_xy {self.cube_xy.round(3).tolist()} -> {new_xy.round(3).tolist()}")
+                self.cube_xy = new_xy
+                self._stages = self._make_stages()
+                self._changed = True
+        elif name == "target_slot_stationary" and res.decided and res.value is not None:
+            new_xy = np.asarray(res.value, dtype=float)[:2]
+            if float(np.linalg.norm(new_xy - self.target_xy)) > 0.015:
+                self.ctx.log(f"  vpo premise updated target_xy {self.target_xy.round(3).tolist()} -> {new_xy.round(3).tolist()}")
+                self.target_xy = new_xy
+                self._stages = self._make_stages()
+                self._changed = True
 
-    def _build_stage(self):
-        cxy = self.cube_xy + self.retry_offset
-        txy = self.target_xy
-        grasp_z = max(0.018, self.cube_top * 0.50)
-
-        if self.phase == "approach_cube":
-            g = np.array([cxy[0], cxy[1], 0.14])
-            self._stage = Stage(
-                "approach_cube", g, [0.020, 0.020, 0.025],
-                Workspace(g, 0.0, -1.0), self._pick_bumps(),
-                prompt=self._pick_prompt(), gripper=1.0, transit_z=0.20,
-            )
-        elif self.phase == "pick_cube":
-            g = np.array([cxy[0], cxy[1], grasp_z])
-            self._stage = Stage(
-                "pick_cube", g, [0.020, 0.020, 0.025],
-                Workspace(g, 0.055, 0.21, guard=0.15), self._pick_bumps(),
-                prompt=self._pick_prompt(), gripper=None, transit_z=0.18,
-            )
-        elif self.phase == "pre_grasp_descent":
-            # Hover-bound channel-potential descent to pre-grasp height (open gripper, hands closing back to policy)
-            g = np.array([cxy[0], cxy[1], max(0.026, grasp_z + 0.008)])
-            self._stage = Stage(
-                "pre_grasp_descent", g, [0.015, 0.015, 0.015],
-                Workspace(g, 0.0, -1.0), self._pick_bumps(),
-                prompt=self._pick_prompt(), gripper=1.0, transit_z=0.18,
-            )
-        elif self.phase == "lift_cube":
-            g = np.array([cxy[0], cxy[1], 0.16])
-            self._stage = Stage(
-                "lift_cube", g, [0.020, 0.020, 0.020],
-                Workspace(g, 0.0, -1.0), [],
-                prompt=self._place_prompt(), gripper=-1.0, transit_z=0.20,
-            )
-        elif self.phase == "carry_to_target":
-            g = np.array([txy[0], txy[1], 0.15])
-            self._stage = Stage(
-                "carry_to_target", g, [0.020, 0.020, 0.025],
-                Workspace(g, 0.0, -1.0), self._place_bumps(),
-                prompt=self._place_prompt(), gripper=-1.0, transit_z=0.20,
-            )
-        elif self.phase == "place_on_target":
-            g = np.array([txy[0], txy[1], 0.022])
-            self._stage = Stage(
-                "place_on_target", g, [0.018, 0.018, 0.020],
-                Workspace(g, 0.032, 0.18, guard=0.12), self._place_bumps(),
-                prompt=self._place_prompt(), gripper=-1.0, transit_z=0.18,
-            )
-        elif self.phase == "lower_to_target":
-            g = np.array([txy[0], txy[1], 0.020])
-            self._stage = Stage(
-                "lower_to_target", g, [0.015, 0.015, 0.015],
-                Workspace(g, 0.0, -1.0), self._place_bumps(),
-                prompt=self._place_prompt(), gripper=-1.0, transit_z=0.18,
-            )
-        elif self.phase == "release_dwell":
-            rp = self.release_p if self.release_p is not None else np.array([txy[0], txy[1], 0.020])
-            g = np.array([rp[0], rp[1], max(0.018, rp[2])])
-            self._stage = Stage(
-                "release_dwell", g, [0.015, 0.015, 0.015],
-                Workspace(g, 0.0, -1.0), [],
-                prompt=self._place_prompt(), gripper=1.0, transit_z=0.18,
-            )
-        elif self.phase == "retreat_up":
-            rp = self.release_p if self.release_p is not None else np.array([txy[0], txy[1], 0.020])
-            g = np.array([rp[0], rp[1], 0.16])
-            self._stage = Stage(
-                "retreat_up", g, [0.015, 0.015, 0.015],
-                Workspace(g, 0.0, -1.0), [],
-                prompt=self._place_prompt(), gripper=1.0, transit_z=0.18,
-            )
-        else:  # done
-            rp = self.release_p if self.release_p is not None else np.array([txy[0], txy[1], 0.16])
-            g = np.array([rp[0], rp[1], 0.16])
-            self._stage = Stage(
-                "done", g, [0.020, 0.020, 0.020],
-                Workspace(g, 0.0, -1.0), [],
-                prompt=self._place_prompt(), gripper=1.0, transit_z=0.18,
-            )
-
-    def _enter(self, new_phase: str):
-        self.phase = new_phase
-        self.phase_steps = 0
-        self.hover_steps = 0
-        self.grasp_hold_steps = 0
-        self.empty_close_steps = 0
-        if new_phase == "release_dwell":
-            self.dwell_steps = 0
-        self._build_stage()
+    def _advance(self, new_k: int):
+        self.k = new_k
         self._changed = True
+        self._stage_step = 0
+        self._grasp_run = 0
+        self._slip_run = 0
+        self._open_run = 0
+        self._hover_steps = 0
+        self._lower_stall = 0
+        self._last_z = None
 
-    # ---- Premise monitor callbacks
-    def _rebuild(self, window, info):
-        if self.variant == "no_model" or self.sheet is None or not window.frames:
-            return None
-        self.rebuilds += 1
-        _, o_last = window.frames[-1]
-        fr = pg.frame_from_obs(o_last, "front")
-        cls = detect_scene_vpo(fr, white_balance=True, button_xy=self.btn_xy)
-        broken = set(info.get("broken", []))
-        out = {}
-
-        if "target_still_there" in broken and cls["targets"]:
-            keys = [(f"step {s}", ob.rgb) for s, ob in window.frames[::max(1, len(window.frames) // 3)][:3]]
-            ans = self.sheet.ask(
-                f"The placement targets moved during execution. Instruction: {self.ctx.instruction}\n"
-                f"Which numbered target pad is now the target we were aiming for?",
-                candidates=cls["targets"], current=o_last.rgb, keys=keys,
-                hint=f"live tracker estimate: {self.live_tracker.tracks[self.target_tid].pos.round(3).tolist()}",
-                n_answers=1, mark_keys=False, blends=False, crops=1, tag="rebuild_target",
-            )
-            _sync_sheet_calls(self.ctx, self.sheet)
-            if ans.ok and ans.ids:
-                cid = ans.ids[0]
-                chosen = next((t for t in cls["targets"] if t.id == cid), None)
-                if chosen is not None:
-                    others = [np.asarray(t.xy).tolist() for t in cls["targets"] if t is not chosen]
-                    out["target_still_there"] = Resolution(
-                        True, {"target_xy": np.asarray(chosen.xy).tolist(), "other_targets_xy": others}, "model:answer_sheet",
-                    )
-
-        if "cube_still_there" in broken and cls["cubes"]:
-            keys = [(f"step {s}", ob.rgb) for s, ob in window.frames[:2]]
-            ans = self.sheet.ask(
-                f"The target cube moved during execution. Instruction: {self.ctx.instruction}\n"
-                f"Which numbered cube is the {self.cube_color} target cube now?",
-                candidates=cls["cubes"], current=o_last.rgb, keys=keys,
-                hint=f"old xy: {self.cube_xy.round(3).tolist()}",
-                n_answers=1, mark_keys=False, blends=False, crops=1, tag="rebuild_cube",
-            )
-            _sync_sheet_calls(self.ctx, self.sheet)
-            if ans.ok and ans.ids:
-                cid = ans.ids[0]
-                chosen = next((c for c in cls["cubes"] if c.id == cid), None)
-                if chosen is not None:
-                    others = [np.asarray(c.xy).tolist() for c in cls["cubes"] if c is not chosen]
-                    out["cube_still_there"] = Resolution(
-                        True, {"cube_xy": np.asarray(chosen.xy).tolist(), "other_cubes_xy": others}, "model:answer_sheet",
-                    )
-        return out or None
-
-    def _on_resolved(self, name: str, r: Resolution):
-        if not r.decided or not isinstance(r.value, dict):
+    def _reperceive_cube(self, o):
+        # Defer re-perception until gripper has lifted out of front-camera occlusion!
+        if float(o.p[2]) < 0.095 and float(np.linalg.norm(o.p[:2] - self.cube_xy)) < 0.09:
+            self._pending_reperceive = True
             return
-        if name == "target_still_there" and "target_xy" in r.value:
-            self.target_xy = np.asarray(r.value["target_xy"], dtype=float)[:2]
-            if "other_targets_xy" in r.value:
-                self.other_targets_xy = [np.asarray(x, dtype=float)[:2] for x in r.value["other_targets_xy"]]
-            # Re-bind target_tid to closest track
-            if self.live_tracker.tracks:
-                self.target_tid = int(np.argmin([float(np.linalg.norm(t.pos - self.target_xy)) for t in self.live_tracker.tracks]))
-            self.phase_steps = 0
-            if self.phase in ("place_on_target", "lower_to_target"):
-                self._enter("carry_to_target")
-            else:
-                self._build_stage()
-                self._changed = True
-        elif name == "cube_still_there" and "cube_xy" in r.value:
-            self.cube_xy = np.asarray(r.value["cube_xy"], dtype=float)[:2]
-            if "other_cubes_xy" in r.value:
-                self.other_cubes_xy = [np.asarray(x, dtype=float)[:2] for x in r.value["other_cubes_xy"]]
-            self.retry_offset = np.zeros(2)
-            if self.phase in ("pick_cube", "pre_grasp_descent"):
-                self._enter("approach_cube")
-            else:
-                self._build_stage()
-                self._changed = True
-
-    def _reperceive_cube(self, o) -> bool:
-        """Re-localize the target cube from current front observation (e.g., after grasp miss or drop)."""
+        self._pending_reperceive = False
         fr = pg.frame_from_obs(o, "front")
-        cls_wb = detect_scene_vpo(fr, white_balance=True, button_xy=self.btn_xy)
-        cls_raw = detect_scene_vpo(fr, white_balance=False, button_xy=self.btn_xy)
-        cubes_wb = cls_wb["cubes"]
-        cubes_raw = cls_raw["cubes"]
-        idx, _, checks = select_target_cube(cubes_wb, cubes_raw, self.cube_color)
-        if idx is not None:
-            self.cube_xy = np.asarray(cubes_wb[idx].xy, dtype=float).copy()
-            self.cube_top = float(cubes_wb[idx].top)
-            self.other_cubes_xy = [np.asarray(c.xy, dtype=float).copy() for i, c in enumerate(cubes_wb) if i != idx]
-            return True
-        return False
+        _, _, cubes, _ = detect_scene_robust(fr, white_balance=True)
+        if not cubes:
+            return
+        # Reject candidates sitting at known non-target cube locations!
+        valid_c = [
+            (i, c) for i, c in enumerate(cubes)
+            if all(float(np.linalg.norm(np.asarray(c.xy) - oc)) > 0.035 for oc in self.other_cubes)
+        ]
+        if not valid_c:
+            return
+        if self._reperceive_needed and self.sheet is not None and len(cubes) > 1:
+            idx_v, _, _ = match_cube_to_color(cubes, [], self.cube_color, True, self.sheet, o.rgb, self.ctx.log)
+            if 0 <= idx_v < len(cubes):
+                cand_xy = np.asarray(cubes[idx_v].xy, dtype=float)
+                if all(float(np.linalg.norm(cand_xy - oc)) > 0.035 for oc in self.other_cubes):
+                    self.cube_xy = cand_xy
+                    self._stages = self._make_stages()
+            self._reperceive_needed = False
+            return
+        best_i, best_c = max(
+            valid_c,
+            key=lambda ic: color_match_score(ic[1], self.cube_color) - 1.5 * float(np.linalg.norm(np.asarray(ic[1].xy) - self.cube_xy)),
+        )
+        if color_match_score(best_c, self.cube_color) < 0.45 and float(np.linalg.norm(np.asarray(best_c.xy) - self.cube_xy)) > 0.06:
+            return
+        self.cube_xy = np.asarray(best_c.xy, dtype=float)
+        self._stages = self._make_stages()
 
-    # ---- Runtime interface
     def stage(self) -> Stage:
-        return self._stage
+        return self._stages[min(self.k, len(self._stages) - 1)]
 
     def stage_changed(self) -> bool:
         c, self._changed = self._changed, False
         return c
 
-    def forced_plan(self, o):
-        """Channel-potential field motion for non-contact transit, pre-grasp descent, release dwell & retreat."""
-        # Hold safely at transit height if a premise window is holding during placement
-        if self.monitor.hold and self.phase in ("carry_to_target", "place_on_target", "lower_to_target"):
-            hold_stage = Stage(
-                "hold_wait", np.array([o.p[0], o.p[1], max(0.16, float(o.p[2]))]),
-                [0.02, 0.02, 0.02], Workspace(o.p, 0.0, -1.0), [], gripper=-1.0,
-            )
-            pts, _ = correction_path(hold_stage, o.p, 8, max_step=0.010)
-            return {"name": "premise_hold", "points": pts, "grippers": [-1.0] * len(pts)}
-
-        if self.phase in ("approach_cube", "pre_grasp_descent", "lift_cube", "carry_to_target", "lower_to_target"):
-            n_steps = 10 if self.phase in ("pre_grasp_descent", "lower_to_target") else 12
-            max_step = 0.010 if self.phase in ("pre_grasp_descent", "lower_to_target") else 0.014
-            pts, _ = correction_path(self._stage, o.p, n_steps, max_step=max_step)
-            grip = float(self._stage.gripper)
-            return {"name": f"channel_{self.phase}", "points": pts, "grippers": [grip] * len(pts)}
-
-        if self.phase == "release_dwell":
-            # Open gripper cleanly over target and dwell (matching expert +10 steps open before lifting)
-            pts = np.repeat(self._stage.goal[None, :], 6, axis=0)
-            return {"name": "channel_release_dwell", "points": pts, "grippers": [1.0] * 6}
-
-        if self.phase in ("retreat_up", "done"):
-            pts, _ = correction_path(self._stage, o.p, 12, max_step=0.012)
-            return {"name": f"channel_{self.phase}", "points": pts, "grippers": [1.0] * len(pts)}
-
-        return None
-
-    def gripper(self, o, cmd: float) -> float:
-        """Gripper safety guard: protect carried cube and forbid premature drop onto wrong targets."""
-        if self.phase in ("approach_cube", "pre_grasp_descent", "release_dwell", "retreat_up", "done"):
-            return 1.0
-        if self.phase in ("lift_cube", "carry_to_target", "lower_to_target"):
+    def gripper(self, o, g: float) -> float:
+        st = self.stage_name()
+        if st == "pick":
+            if not self.stage().workspace.contains(o.p, margin=0.01):
+                return 1.0
+            return g
+        if st in ("lift_cube", "transport_place", "lower_place"):
             return -1.0
-        if self.phase == "place_on_target":
-            dist_xy = float(np.linalg.norm(o.p[:2] - self.target_xy))
-            if self.monitor.hold or dist_xy > 0.032 or o.p[2] > 0.065:
-                return -1.0
-            return cmd
-        # pick_cube: full control stays with the policy!
-        return cmd
+        return 1.0
 
-    def update(self, o) -> list:
+    def forced_plan(self, o) -> Optional[dict]:
+        st = self.stage_name()
+        if self.monitor.hold and st in ("transport_place", "lower_place"):
+            hold_pt = np.array([o.p[0], o.p[1], max(0.165, float(o.p[2]))])
+            pts = np.tile(hold_pt, (EXEC_HORIZON, 1))
+            return {"name": "hold_for_premise", "points": pts, "grippers": [-1.0] * EXEC_HORIZON}
+
+        if st == "pick":
+            # Only pre-position open gripper after a genuine stall inside W_0 (never mid-descent from home!)
+            if self._hover_steps >= 45 and self._nudge_count < 4:
+                self._hover_steps = 0
+                self._nudge_count += 1
+                if self._nudge_count >= 2:
+                    self._stages = self._make_stages()
+                offsets = [(0.0, 0.0), (0.008, 0.0), (-0.008, 0.0), (0.0, 0.008)]
+                ox, oy = offsets[min(self._nudge_count - 1, len(offsets) - 1)]
+                pre_stage = Stage(
+                    name="pre_grasp_open",
+                    goal=np.array([self.cube_xy[0] + ox, self.cube_xy[1] + oy, 0.105]),
+                    sigma=np.array([0.008, 0.008, 0.012]),
+                    workspace=Workspace(self.cube_xy, 0.0, -1.0),
+                    bumps=self._fresh_bumps(include_non_target_slots=False),
+                    gripper=1.0,
+                    transit_z=0.17,
+                    floor_z=0.040,
+                )
+                pts, _ = correction_path(pre_stage, o.p, EXEC_HORIZON, max_step=0.012)
+                return {"name": "pre_grasp_open_position", "points": pts, "grippers": [1.0] * len(pts)}
+            return None
+
+        stage = self.stage()
+        if st == "release_dwell":
+            pts = np.tile(stage.goal, (EXEC_HORIZON, 1))
+            return {"name": "release_dwell", "points": pts, "grippers": [1.0] * EXEC_HORIZON}
+        max_step = 0.010 if st == "lower_place" else 0.013
+        pts, _ = correction_path(stage, o.p, EXEC_HORIZON, max_step=max_step)
+        return {"name": f"field_{st}", "points": pts, "grippers": [stage.gripper] * len(pts)}
+
+    def update(self, o) -> list[str]:
         ev = []
+        self._stage_step += 1
         self.monitor.update(o, o.step)
-        if not self.monitor.hold:
-            self.phase_steps += 1
+        st = self.stage_name()
+        d_cube_xy = float(np.linalg.norm(o.p[:2] - self.cube_xy))
+        d_tgt_xy = float(np.linalg.norm(o.p[:2] - self.target_xy))
+        holding = (0.008 <= o.finger <= 0.029)
+        empty_closed = (o.finger < 0.007)
 
-        cxy = self.cube_xy + self.retry_offset
-        dist_cube = float(np.linalg.norm(o.p[:2] - cxy))
-        dist_targ = float(np.linalg.norm(o.p[:2] - self.target_xy))
-        holding = (0.010 <= o.finger <= 0.031)
-        empty_closed = (o.finger < 0.008)
-        open_now = (o.finger >= 0.034)
-        steps_left = (self.ctx.step_limit - o.step) if self.ctx.step_limit else 999
-
-        if self.phase == "approach_cube":
-            if dist_cube < 0.025 and abs(o.p[2] - 0.14) < 0.030:
-                self._enter("pick_cube")
-                ev.append("approach_cube -> pick_cube")
-            elif self.phase_steps >= 55:
-                self._enter("pick_cube")
-                ev.append("approach_cube timeout -> pick_cube")
-
-        elif self.phase == "pick_cube":
-            # 1) Confirmed lift by policy (object clearly above 5cm evaluator threshold!)
-            if holding and o.p[2] >= 0.068:
-                self.fail_counter.success("cube")
-                self._enter("lift_cube")
-                ev.append(f"pick confirmed (z={o.p[2]:.3f}, w={o.finger:.4f}) -> lift_cube")
-            # 2) Policy grasped cube low on table and holds it steady -> field lifts safely!
-            elif holding and o.cmd_gripper < 0 and dist_cube < 0.055 and o.p[2] <= 0.058:
-                self.grasp_hold_steps += 1
-                if self.grasp_hold_steps >= 8:
-                    self.fail_counter.success("cube")
-                    self._enter("lift_cube")
-                    ev.append(f"low grasp confirmed (z={o.p[2]:.3f}, w={o.finger:.4f}) -> lift_cube")
-            else:
-                self.grasp_hold_steps = 0
-
-            # 3) Empty close detection -> retry with re-perception and changed approach!
-            if empty_closed and o.cmd_gripper < 0:
-                self.empty_close_steps += 1
-            else:
-                self.empty_close_steps = 0
-
-            if self.empty_close_steps >= 8:
-                self.grasp_retries += 1
-                act = self.fail_counter.fail("cube", approach=f"retry_{self.grasp_retries}", why="gripper closed empty")
+        if st == "pick":
+            if self._pending_reperceive and float(o.p[2]) >= 0.092:
                 self._reperceive_cube(o)
-                # Alternate small xy micro-offset on retries so we never repeat an identical failing attempt
-                offsets = [np.array([0.0, 0.0]), np.array([0.008, 0.0]), np.array([-0.008, 0.0]), np.array([0.0, 0.008])]
-                self.retry_offset = offsets[self.grasp_retries % len(offsets)]
-                self._enter("approach_cube")
-                ev.append(f"grasp miss ({act}) -> reperceive & approach_cube")
+            finger_stable = (self._last_finger is not None and abs(o.finger - self._last_finger) < 0.0025)
+            solid_grasp = (0.011 <= o.finger <= 0.027) and finger_stable
+            self._last_finger = float(o.finger)
+            if solid_grasp and d_cube_xy < 0.055 and o.p[2] < 0.048:
+                self._grasp_run += 1
             else:
-                # 4) Hover bound (SKILL.md Section 7 lesson #2): if policy hovers over target without descending
-                if o.p[2] > 0.070 and dist_cube < 0.065:
-                    self.hover_steps += 1
-                else:
-                    self.hover_steps = max(0, self.hover_steps - 2)
-                hover_cap = 35 if steps_left < 220 else 48
-                if self.hover_steps >= hover_cap:
-                    self.hover_triggers += 1
+                self._grasp_run = 0
+            # Genuine stall inside W_0 only (not during initial descent from z=0.52!)
+            in_w = (d_cube_xy < 0.065 and o.p[2] < 0.145)
+            descending = (self._last_z is not None and (self._last_z - o.p[2]) > 0.004)
+            if in_w and o.finger > 0.032 and not descending:
+                self._hover_steps += 1
+            elif not in_w:
+                self._hover_steps = 0
+            self._last_z = float(o.p[2])
+
+            if empty_closed and d_cube_xy < 0.065 and o.p[2] < 0.075:
+                self._slip_run += 1
+                if self._slip_run >= 6:
+                    act = self.fc.fail("target_cube", approach=f"pick_{self._nudge_count}", why="closed_empty")
+                    ev.append(f"pick closed empty ({act})")
+                    self._slip_run = 0
+                    if act == "reperceive":
+                        self._reperceive_needed = True
                     self._reperceive_cube(o)
-                    self._enter("pre_grasp_descent")
-                    ev.append(f"hover bound ({hover_cap} steps) -> pre_grasp_descent")
+                    self._hover_steps = 45
+            else:
+                self._slip_run = 0
 
-        elif self.phase == "pre_grasp_descent":
-            # Descend open gripper to pre-grasp height, then hand closing right back to policy!
-            if (o.p[2] <= max(0.034, self.cube_top * 0.50 + 0.015) and dist_cube < 0.025) or self.phase_steps >= 28:
-                self._enter("pick_cube")
-                ev.append(f"pre_grasp_descent done (z={o.p[2]:.3f}) -> pick_cube")
+            if self._grasp_run >= 3:
+                self.cube_xy = o.p[:2].copy()
+                self._stages = self._make_stages()
+                self._advance(1)
+                ev.append(f"grasp confirmed (f={o.finger:.4f}, z={o.p[2]:.3f}) -> lift_cube")
 
-        elif self.phase == "lift_cube":
-            if empty_closed and self.phase_steps >= 6:
-                self.drop_recoveries += 1
+        elif st == "lift_cube":
+            self._slip_run = self._slip_run + 1 if not holding else 0
+            if self._slip_run >= 4:
+                act = self.fc.fail("target_cube", approach="lift", why=f"lost_grasp(f={o.finger:.4f})")
+                if act == "reperceive":
+                    self._reperceive_needed = True
                 self._reperceive_cube(o)
-                self._enter("approach_cube")
-                ev.append("lost cube during lift -> approach_cube")
-            elif o.p[2] >= 0.135 or self.phase_steps >= 24:
-                self._enter("carry_to_target")
-                ev.append(f"lift_cube done (z={o.p[2]:.3f}) -> carry_to_target")
+                self._advance(0)
+                ev.append(f"grasp lost during lift ({act}) -> pick")
+            elif o.p[2] >= 0.135 or self._stage_step >= 35:
+                self._advance(2)
+                ev.append(f"lifted (z={o.p[2]:.3f}) -> transport_place")
 
-        elif self.phase == "carry_to_target":
-            if empty_closed and self.phase_steps >= 8:
-                self.drop_recoveries += 1
+        elif st == "transport_place":
+            self._slip_run = self._slip_run + 1 if not holding else 0
+            if self._slip_run >= 4:
+                act = self.fc.fail("target_cube", approach="transport", why=f"dropped_in_transit(f={o.finger:.4f})")
+                if act == "reperceive":
+                    self._reperceive_needed = True
                 self._reperceive_cube(o)
-                self._enter("approach_cube")
-                ev.append("dropped cube during carry -> approach_cube")
-            elif not self.monitor.hold and dist_targ < 0.024 and o.p[2] <= 0.175:
-                # If steps are tight, go straight to lower_to_target; else let policy place first!
-                if steps_left < 85:
-                    self.place_fallback_triggers += 1
-                    self._enter("lower_to_target")
-                    ev.append("carry_to_target (tight budget) -> lower_to_target")
-                else:
-                    self._enter("place_on_target")
-                    ev.append("carry_to_target -> place_on_target")
-            elif not self.monitor.hold and self.phase_steps >= 65:
-                self._enter("lower_to_target")
-                ev.append("carry_to_target timeout -> lower_to_target")
+                self._advance(0)
+                ev.append(f"grasp lost in transit ({act}) -> pick")
+            elif d_tgt_xy < 0.015 and not self.monitor.hold:
+                self._advance(3)
+                ev.append(f"over target (err={d_tgt_xy*1000:.1f}mm) -> lower_place")
 
-        elif self.phase == "place_on_target":
-            if open_now and dist_targ <= 0.045 and o.p[2] <= 0.060:
-                self.release_p = o.p.copy()
-                self._enter("release_dwell")
-                ev.append(f"policy released cube on target (d={dist_targ:.3f}, z={o.p[2]:.3f}) -> release_dwell")
-            elif not self.monitor.hold and (self.phase_steps >= 45 or steps_left < 65):
-                psteps = self.phase_steps
-                self.place_fallback_triggers += 1
-                self._enter("lower_to_target")
-                ev.append(f"place_on_target timeout ({psteps} steps) -> lower_to_target")
+        elif st == "lower_place":
+            self._slip_run = self._slip_run + 1 if (not holding and o.p[2] > 0.055) else 0
+            if self._last_z is not None and abs(o.p[2] - self._last_z) < 0.001 and o.p[2] <= 0.036:
+                self._lower_stall += 1
+            else:
+                self._lower_stall = 0
+            self._last_z = float(o.p[2])
+            if self._slip_run >= 4:
+                act = self.fc.fail("target_cube", approach="lower", why=f"slipped_before_drop(f={o.finger:.4f})")
+                self._reperceive_cube(o)
+                self._advance(0)
+                ev.append(f"slipped before drop ({act}) -> pick")
+            elif (o.p[2] <= 0.026 and d_tgt_xy < 0.020) or self._lower_stall >= 5 or self._stage_step >= 45:
+                self._advance(4)
+                ev.append(f"at placement height (z={o.p[2]:.3f}, err={d_tgt_xy*1000:.1f}mm) -> release_dwell")
 
-        elif self.phase == "lower_to_target":
-            if not self.monitor.hold:
-                if (dist_targ < 0.024 and o.p[2] <= 0.028) or (self.phase_steps >= 28 and dist_targ <= 0.042):
-                    self.release_p = o.p.copy()
-                    self._enter("release_dwell")
-                    ev.append(f"lower_to_target reached (d={dist_targ:.3f}, z={o.p[2]:.3f}) -> release_dwell")
-                elif self.phase_steps >= 28 and dist_targ > 0.042:
-                    self._enter("carry_to_target")
-                    ev.append(f"lower_to_target too far (d={dist_targ:.3f}) -> carry_to_target")
+        elif st == "release_dwell":
+            self._open_run = self._open_run + 1 if o.finger >= 0.0385 else 0
+            if self._open_run >= 5 or self._stage_step >= 18:
+                self._advance(5)
+                ev.append(f"released (f={o.finger:.4f}, steps={self._stage_step}) -> retreat_up")
 
-        elif self.phase == "release_dwell":
-            if open_now:
-                self.dwell_steps += 1
-            if self.dwell_steps >= 10 or self.phase_steps >= 22:
-                self._enter("retreat_up")
-                ev.append(f"release_dwell done (w={o.finger:.4f}) -> retreat_up")
-
-        elif self.phase == "retreat_up":
-            if o.p[2] >= 0.140 or self.phase_steps >= 30:
-                self._enter("done")
-                ev.append(f"retreat_up done (z={o.p[2]:.3f}) -> done")
+        elif st == "retreat_up":
+            if o.p[2] >= 0.160 and self._stage_step >= 15:
+                ev.append(f"retreat_up complete (z={o.p[2]:.3f})")
 
         return ev
 
     def ledger(self) -> dict:
         return {
-            "stage": self.phase,
+            "stage": self.stage_name(),
             "cube_xy": self.cube_xy.round(4).tolist(),
             "target_xy": self.target_xy.round(4).tolist(),
-            "target_tid": self.target_tid,
-            "hover_triggers": self.hover_triggers,
-            "grasp_retries": self.grasp_retries,
-            "drop_recoveries": self.drop_recoveries,
-            "place_fallback_triggers": self.place_fallback_triggers,
-            "rebuilds": self.rebuilds,
-            "fallbacks": self.ladder.counts(),
-            "failures": self.fail_counter.summary(),
-            "tracker": self.live_tracker.health(),
-            "sheet": self.sheet.stats() if self.sheet is not None else {},
+            "cube_color": self.cube_color,
+            "compile": self.compile_report,
             "premises": self.monitor.ledger(),
+            "retries": self.fc.summary(),
+            "vlm_stats": self.sheet.stats() if self.sheet is not None else None,
         }
 
 
-# ---------------------------------------------------------------------------------------------------------
-# Entry point called by plus_run.py
-# ---------------------------------------------------------------------------------------------------------
+# -----------------------------------------------------------------------------------------------
+# Entry point: build_plus(ctx)
+# -----------------------------------------------------------------------------------------------
 def build_plus(ctx) -> VPOField:
-    variant = os.environ.get("COMPASS_VPO_VARIANT") or os.environ.get("COMPASS_VARIANT") or "plus"
-    max_calls = int(ctx.opts.get("max_model_calls", 4))
-    sheet = asr.AnswerSheet(
-        max_calls=max_calls,
-        max_seconds=240,
-        timeout=95,
-        retries=0,           # 1 attempt per call so a backend stall never violates the 180s progress limit
-        cache_dir=ctx.out / "looks",
-        log=ctx.log,
+    """Compile VideoPlaceOrder from conditioning video + reset observation (0 simulator GT)."""
+    t0 = time.time()
+    opts = dict(ctx.opts or {})
+    variant = os.environ.get("COMPASS_VARIANT", "plus").lower()
+    use_vlm = bool(opts.get("use_vlm", True)) and (variant != "no_vlm")
+    effort = str(opts.get("vlm_effort", os.environ.get("VPO_VLM_EFFORT", "high")))
+    sheet = None
+    if use_vlm:
+        sheet = AnswerSheet(
+            effort=effort,
+            max_calls=int(opts.get("vlm_max_calls", 6)),
+            max_seconds=int(opts.get("vlm_max_seconds", 420)),
+            timeout=int(opts.get("vlm_timeout", 110)),
+            retries=1,
+            cache_dir=ctx.out / "looks",
+            log=ctx.log,
+        )
+
+    npz = np.load(ctx.dump / "demo.npz")
+    rgb_all, depth_all = npz["rgb"], npz["depth"]
+    eef_all, grip_all = npz["eef"], npz["gripper"]
+    joints_all, src_all = npz["joints"], npz["src_index"]
+
+    if len(rgb_all) < 2:
+        raise RuntimeError("VideoPlaceOrder requires conditioning video frames")
+    rgb_vid, rgb_ex = rgb_all[:-1], rgb_all[-1]
+    depth_vid, depth_ex = depth_all[:-1], depth_all[-1]
+    eef_vid, eef_ex = eef_all[:-1], eef_all[-1]
+    grip_vid, grip_ex = grip_all[:-1], grip_all[-1]
+    joints_vid, joints_ex = joints_all[:-1], joints_all[-1]
+    src_vid = src_all[:-1]
+
+    ext = np.asarray(ctx.reset["extrinsic"], dtype=np.float64)
+    K = ctx.reset.get("intrinsics")
+    K = np.asarray(K, dtype=np.float64) if K is not None else _default_K(rgb_ex.shape[0], rgb_ex.shape[1])
+    z_table = _estimate_table_z(K, ext, depth_ex)
+    fds = FastDepthScene(K, ext, z_table=z_table, H=rgb_ex.shape[0], W=rgb_ex.shape[1])
+
+    req_col, req_ord = parse_instruction(ctx.instruction)
+    if (req_col is None or req_ord is None) and sheet is not None:
+        ctx.log(f"  vpo instruction regex incomplete ({req_col}, {req_ord}); using VLM fallback")
+        cands = [{"id": i, "bbox": [0, 0, 10, 10], "ordinal": i} for i in range(1, 13)]
+        ans = sheet.ask(f"Instruction: {ctx.instruction!r}. Which 1-based ordinal placement number (1..12) is requested?",
+                        candidates=cands, current=rgb_ex, keys=[], blends=False, crops=0, n_answers=1)
+        if ans.ok and ans.ids and req_ord is None:
+            req_ord = ans.ids[0]
+    if req_ord is None:
+        req_ord = 1
+    ctx.log(f"  vpo parsed instruction: color={req_col!r}, ord={req_ord} (z_table={z_table*1000:.1f}mm)")
+
+    fr0 = pg.Frame(rgb=rgb_vid[0], depth=depth_vid[0], extrinsic=ext, K=K,
+                   q=joints_vid[0], eef=eef_vid[0], finger=float(grip_vid[0, 0]), cam="front", step=0)
+    fr_ex = pg.Frame(rgb=rgb_ex, depth=depth_ex, extrinsic=ext, K=K,
+                     q=joints_ex, eef=eef_ex, finger=float(grip_ex[0]), cam="front", step=0)
+    _, tgts0, cubes0, _ = detect_scene_robust(fr0, white_balance=True)
+    _, tgts_ex, cubes_ex, fix_ex = detect_scene_robust(fr_ex, white_balance=True)
+
+    cubes_wrist = []
+    if ctx.reset.get("wrist") is not None and ctx.reset.get("wrist_depth") is not None and ctx.reset.get("wrist_extrinsic") is not None:
+        wK = ctx.reset.get("wrist_intrinsics")
+        wK = np.asarray(wK, dtype=np.float64) if wK is not None else _default_K(ctx.reset["wrist"].shape[0], ctx.reset["wrist"].shape[1])
+        fr_w = pg.Frame(rgb=ctx.reset["wrist"], depth=ctx.reset["wrist_depth"], extrinsic=ctx.reset["wrist_extrinsic"],
+                        K=wK, q=joints_ex, eef=eef_ex, finger=float(grip_ex[0]), cam="wrist", step=0)
+        _, _, cubes_wrist, _ = detect_scene_robust(fr_w, white_balance=True)
+
+    pts_ex, valid_ex = fds.xyz(depth_ex)
+    lighting_anom, light_why = detect_lighting_anomaly(rgb_ex, pts_ex, valid_ex)
+    if not lighting_anom and len(rgb_vid) >= 4:
+        mid_k = len(rgb_vid) // 2
+        pts_m, val_m = fds.xyz(depth_vid[mid_k])
+        mid_anom, mid_why = detect_lighting_anomaly(rgb_vid[mid_k], pts_m, val_m)
+        if mid_anom:
+            lighting_anom, light_why = True, f"dynamic_lighting({mid_why})"
+        else:
+            delta_rgb = float(np.max(np.abs(rgb_vid[mid_k].astype(np.float64).mean(axis=(0, 1))
+                                            - rgb_ex.astype(np.float64).mean(axis=(0, 1)))))
+            if delta_rgb > 28.0:
+                lighting_anom, light_why = True, f"dynamic_lighting(delta_rgb={delta_rgb:.0f})"
+    if lighting_anom:
+        ctx.log(f"  vpo lighting anomaly detected: {light_why}")
+
+    if not cubes_ex or not tgts_ex:
+        raise RuntimeError(f"vpo scene inventory incomplete: {len(cubes_ex)} cubes, {len(tgts_ex)} targets")
+
+    target_cube_idx_ex, _, cube_info = match_cube_to_color(
+        cubes_ex, cubes_wrist, req_col or "red", lighting_anom, sheet, rgb_ex, ctx.log
     )
-    ev = analyze_video_evidence(ctx, sheet=sheet, variant=variant)
-    ctx.log(
-        f"vpo build_plus ready in {ev['t_analyze_s']}s: cube={ev['cube_color']}@{ev['cube_xy'].round(3).tolist()} "
-        f"-> target=T{ev['target_tid']}@{ev['target_xy'].round(3).tolist()} "
-        f"(cube_route={ev['cube_dec'].route}, target_route={ev['target_dec'].route}, variant={variant})"
+    if target_cube_idx_ex < 0:
+        target_cube_idx_ex = 0
+    cube_xy = np.asarray(cubes_ex[target_cube_idx_ex].xy, dtype=float)
+    other_cubes = [np.asarray(c.xy, dtype=float) for i, c in enumerate(cubes_ex) if i != target_cube_idx_ex]
+    fixtures = [np.asarray(f.xy, dtype=float) for f in fix_ex]
+    slots0 = [np.asarray(t.xy, dtype=float) for t in tgts0]
+    slots_ex = [np.asarray(t.xy, dtype=float) for t in tgts_ex]
+    target_top_med = float(np.median([t.top for t in tgts_ex]))
+
+    vid_report = solve_conditioning_video(
+        rgb_vid=rgb_vid, depth_vid=depth_vid, eef_vid=eef_vid, grip_vid=grip_vid,
+        src_idx=src_vid, fds=fds, slots0=slots0, slots_ex=slots_ex,
+        cubes0=cubes0, cubes_ex=cubes_ex, target_cube_idx_ex=target_cube_idx_ex,
+        req_ord=req_ord, target_top_med=target_top_med, sheet=sheet, log=ctx.log,
+        fixtures_xy=fixtures,
     )
-    return VPOField(ctx, ev, sheet=sheet, variant=variant)
+
+    chosen_slot_ex = vid_report["chosen_slot_ex"]
+    if chosen_slot_ex < 0 or chosen_slot_ex >= len(slots_ex):
+        ctx.log(f"  vpo WARNING: solver returned invalid slot {chosen_slot_ex}; falling back to slot 0")
+        chosen_slot_ex = 0
+    target_xy = slots_ex[chosen_slot_ex]
+
+    z_thresh = max(0.0025, min(0.0050, 0.52 * target_top_med))
+    z_hi_tgt = max(0.0145, target_top_med + 0.007)
+
+    compile_report = {
+        "req_color": req_col,
+        "req_ord": req_ord,
+        "n_cubes": len(cubes_ex),
+        "n_targets": len(slots_ex),
+        "lighting_anom": lighting_anom,
+        "lighting_why": light_why,
+        "cube_info": cube_info,
+        "video": vid_report,
+        "chosen_cube_xy": cube_xy.round(4).tolist(),
+        "chosen_target_xy": target_xy.round(4).tolist(),
+        "compile_wall_s": round(time.time() - t0, 2),
+    }
+    try:
+        (ctx.out / "compile_report.json").write_text(json.dumps(compile_report, indent=2, default=str))
+    except Exception:
+        pass
+
+    ctx.log(f"  vpo compiled in {compile_report['compile_wall_s']:.2f}s: cube={req_col}@{cube_xy.round(3).tolist()} "
+            f"-> target S{chosen_slot_ex}@{target_xy.round(3).tolist()} "
+            f"(touching={vid_report['post_drop_windows_touching']}, ambig={vid_report['ambiguous_windows']}, "
+            f"visits={len(vid_report['target_visits'])}, vlm_calls={sheet.calls if sheet else 0})")
+
+    return VPOField(
+        ctx=ctx, fds=fds, cube_xy=cube_xy, cube_color=req_col or "red",
+        target_xy=target_xy, all_slots=slots_ex, other_cubes=other_cubes,
+        fixtures=fixtures, z_thresh=z_thresh, z_hi_tgt=z_hi_tgt,
+        sheet=sheet, compile_report=compile_report,
+    )

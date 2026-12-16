@@ -1,709 +1,558 @@
-"""Geometry-first perception and conditioning-video analysis for MoveCube (RoboMME & RoboMME-Plus).
-
-Reads only observations (RGB-D, camera extrinsics, robot state) — never simulator state.
-"""
+"""Conditioning-video analysis, physics calibration extraction, and high-effort VLM verification for MoveCube."""
 from __future__ import annotations
 
-import math
-from typing import Any
+import json
+import os
+import time
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Optional
 
 import numpy as np
-from scipy import ndimage
+from PIL import Image, ImageDraw
 
-from tasks import answer_sheet as asr
-from tasks import plus_geo as pg
-
-MC_GEO_KW = dict(
-    x_range=(-0.55, 0.45),
-    y_range=(-0.55, 0.55),
-    drop=("fragment",),
-    white_balance=True,
-)
+from tasks.evidence_check import Evidence, count_plausible
+from tasks.mc_perception import DEFAULT_K, SceneState, parse_scene, unproject_view
 
 
-def _unit(v: np.ndarray, fallback=(1.0, 0.0)) -> np.ndarray:
-    v = np.asarray(v, dtype=float)
-    n = float(np.linalg.norm(v))
-    if n < 1e-8:
-        return np.asarray(fallback, dtype=float)
-    return v / n
+@dataclass
+class CandidateItem:
+    cid: int
+    kind: str                  # "hook" | "poke" | "scoop" | "ball" | "cue" | "orig_peg"
+    xy: np.ndarray
+    z: float
+    desc: str
+    obj: object                # ToolInfo | BallInfo | CueInfo
 
 
-def _obj_cloud(fr: pg.Frame, sc: pg.Scene, obj_id: int):
-    """Return (world_xyz_above_plane (N,3), rgb (N,3)) for pixels labelled `obj_id` in `sc`."""
-    if sc.labels is None or fr.depth is None:
-        return np.zeros((0, 3)), np.zeros((0, 3))
-    m = sc.labels == obj_id
-    if not m.any():
-        return np.zeros((0, 3)), np.zeros((0, 3))
-    world = pg.backproject(fr.depth, fr.extrinsic, fr.K)
-    a, b, c = sc.plane
-    W = world[m]
-    ok = np.all(np.isfinite(W), axis=1)
-    W = W[ok]
-    if len(W) == 0:
-        return np.zeros((0, 3)), np.zeros((0, 3))
-    z_above = W[:, 2] - (a * W[:, 0] + b * W[:, 1] + c)
-    xyz = np.column_stack([W[:, 0], W[:, 1], z_above])
-    rgb = fr.rgb[m][ok] if fr.rgb is not None else np.zeros((len(W), 3))
-    return xyz, rgb
+@dataclass
+class VideoAnalysis:
+    method: str                # hook | poke | scoop | ball | cue | peg_push | gripper_push | grasp_putdown
+    confidence: float
+    margin_ok: bool
+    reasons: list[str] = field(default_factory=list)
+    # Physics / kinematic measurements from conditioning video (for execution calibration)
+    dist_demo_ct: float = 0.20
+    h_drop_demo: Optional[float] = None
+    s_rel_demo: Optional[float] = None
+    dz_rel_demo: float = 0.025
+    v_demo_peak: Optional[float] = None
+    stroke_len_demo: Optional[float] = None
+    grasp_z_demo: float = 0.020
+    load_pitch_demo: float = 0.14
+    dump_pitch_demo: float = 0.33
+    key_indices: list[int] = field(default_factory=list)
+    vlm_used: bool = False
+    vlm_result: Optional[dict] = None
+    selected_candidate_id: Optional[int] = None
 
 
-def _heightmap_cloud(sc: pg.Scene, centre_xy, radius: float, z_min: float = 0.008):
-    """Fallback point cloud (N, 3) from front scene heightmap within `radius` of `centre_xy`."""
-    if sc.heightmap is None:
-        return np.zeros((0, 3))
-    hm = sc.heightmap
-    nx, ny = hm.shape
-    gx = MC_GEO_KW["x_range"][0] + (np.arange(nx) + 0.5) * pg.DEFAULTS["cell"]
-    gy = MC_GEO_KW["y_range"][0] + (np.arange(ny) + 0.5) * pg.DEFAULTS["cell"]
-    X, Y = np.meshgrid(gx, gy, indexing="ij")
-    c = np.asarray(centre_xy, dtype=float)[:2]
-    m = np.isfinite(hm) & (hm >= z_min) & ((X - c[0]) ** 2 + (Y - c[1]) ** 2 <= radius ** 2)
-    if not m.any():
-        return np.zeros((0, 3))
-    return np.column_stack([X[m], Y[m], hm[m]])
+def build_candidates(scene: SceneState) -> list[CandidateItem]:
+    """Build deterministic numbered candidate list for execution scene tools / ball / cue."""
+    items: list[CandidateItem] = []
+    cid = 1
+    for t in sorted(scene.tools, key=lambda x: (round(float(x.handle_xy[0]), 2), round(float(x.handle_xy[1]), 2))):
+        items.append(CandidateItem(
+            cid=cid,
+            kind=t.kind,
+            xy=t.handle_xy.copy(),
+            z=t.handle_z_max,
+            desc=f"{t.kind} handle xy=({t.handle_xy[0]:+.3f},{t.handle_xy[1]:+.3f}) L={t.tip_dist:.2f}m headW={t.head_width:.3f}m fill={t.head_fill:.2f}",
+            obj=t,
+        ))
+        cid += 1
+    if scene.ball is not None:
+        items.append(CandidateItem(
+            cid=cid,
+            kind="ball",
+            xy=scene.ball.xy.copy(),
+            z=scene.ball.z_max,
+            desc=f"ball xy=({scene.ball.xy[0]:+.3f},{scene.ball.xy[1]:+.3f}) r={scene.ball.radius:.3f}m",
+            obj=scene.ball,
+        ))
+        cid += 1
+    if scene.cue is not None:
+        items.append(CandidateItem(
+            cid=cid,
+            kind="cue",
+            xy=scene.cue.grip_xy.copy(),
+            z=scene.cue.grip_z_max,
+            desc=f"cue_grip xy=({scene.cue.grip_xy[0]:+.3f},{scene.cue.grip_xy[1]:+.3f}) z={scene.cue.grip_z:.3f}m piv=({scene.cue.pivot_xy[0]:+.3f},{scene.cue.pivot_xy[1]:+.3f}) R={scene.cue.grip_radius:.3f}m",
+            obj=scene.cue,
+        ))
+        cid += 1
+    return items
 
 
-def detect_mc(fr_front: pg.Frame, fr_wrist: pg.Frame | None = None, h_min: float = 0.006,
-              expected_area: float | None = None, white_balance: bool = True):
-    """Run geometry-first detection on front (+ optional wrist) with MoveCube's extended workspace."""
-    kw = dict(MC_GEO_KW, h_min=h_min, expected_area=expected_area, white_balance=white_balance)
-    sc_front = pg.detect(fr_front, **kw)
-    if fr_wrist is not None and fr_wrist.depth is not None and fr_wrist.extrinsic is not None:
-        sc_merged = pg.detect_views([fr_front, fr_wrist], **kw)
-    else:
-        sc_merged = sc_front
-    return sc_front, sc_merged
+def _project_world_to_pixel(xyz: np.ndarray, K: np.ndarray, ext: np.ndarray, W: int = 256, H: int = 256) -> Optional[tuple[int, int]]:
+    R = np.asarray(ext[:3, :3], dtype=float)
+    t = np.asarray(ext[:3, 3], dtype=float)
+    pc = R @ np.asarray(xyz, dtype=float) + t
+    if pc[2] <= 0.05:
+        return None
+    u = int(round(K[0, 0] * pc[0] / pc[2] + K[0, 2]))
+    v = int(round(K[1, 1] * pc[1] / pc[2] + K[1, 2]))
+    if 0 <= u < W and 0 <= v < H:
+        return (u, v)
+    return None
 
 
-def extract_tool_geometry(xyz: np.ndarray, rgb: np.ndarray | None = None) -> dict[str, Any]:
-    """Extract handle_xy, tip_xy, L_tool, hook_bend_vec, and geometric kind guess from tool cloud."""
-    if len(xyz) < 6:
-        return {}
-    xy = xyz[:, :2]
-    cen = xy.mean(0)
-    cov = np.cov((xy - cen).T) + np.eye(2) * 1e-9
-    _, evec = np.linalg.eigh(cov)
-    u = evec[:, 1]
-    v = np.array([-u[1], u[0]])
-    s = (xy - cen) @ u
-    t = (xy - cen) @ v
-    s_min, s_max = float(s.min()), float(s.max())
-    L = s_max - s_min
-
-    win = min(0.055, max(0.03, 0.25 * L))
-    ma = s <= s_min + win
-    mb = s >= s_max - win
-
-    def _end_stats(mask):
-        if not mask.any():
-            return cen, 0.0, 0.0, 0.0, 0.0
-        pts = xy[mask]
-        ts = t[mask]
-        w_end = float(np.quantile(ts, 0.95) - np.quantile(ts, 0.05))
-        t_asym = float(np.mean(ts))
-        t_max_abs = float(np.max(np.abs(ts)))
-        col_score = 0.0
-        if rgb is not None and len(rgb) == len(xyz):
-            px = rgb[mask].astype(float)
-            teal_score = float(np.mean((px[:, 1] + px[:, 2]) * 0.5 - px[:, 0]))
-            peach_score = float(np.mean(px[:, 0] - px[:, 2]))
-            col_score = teal_score - peach_score
-        return pts.mean(0), w_end, t_asym, t_max_abs, col_score
-
-    pa, wa, asyma, maxa, col_a = _end_stats(ma)
-    pb, wb, asymb, maxb, col_b = _end_stats(mb)
-
-    # Geometric kind:
-    # - scoop: shorter (L < 0.23) with wide symmetric pan (w_end > 0.060, |asym| < 0.022)
-    # - hook: asymmetric L-bend at one end (|asym| > 0.016 or max_t > 0.042 and asymmetric)
-    # - poke: straight stick
-    handle_is_a = True
-    kind_geom = "poke"
-    if max(wa, wb) > 0.060 and min(wa, wb) < 0.048:
-        wide_asym = abs(asyma) if wa > wb else abs(asymb)
-        if L < 0.23 and wide_asym < 0.022:
-            kind_geom = "scoop"
-        else:
-            kind_geom = "hook"
-        handle_is_a = wa < wb
-    elif max(abs(asyma), abs(asymb)) > 0.015 or max(maxa, maxb) > 0.042:
-        kind_geom = "hook"
-        score_a_tip = abs(asyma) + 0.5 * maxa
-        score_b_tip = abs(asymb) + 0.5 * maxb
-        if abs(score_a_tip - score_b_tip) > 0.008:
-            handle_is_a = score_b_tip > score_a_tip
-        else:
-            handle_is_a = col_a >= col_b
-    else:
-        handle_is_a = col_a >= col_b
-
-    if handle_is_a:
-        shaft_dir = u
-        s_h = s_min + min(0.024, 0.12 * L)
-        s_t = s_max - min(0.020, 0.10 * L)
-        t_tip = asymb
-    else:
-        shaft_dir = -u
-        s_h = s_max - min(0.024, 0.12 * L)
-        s_t = s_min + min(0.020, 0.10 * L)
-        t_tip = asyma
-
-    mh = np.abs(s - s_h) < 0.022
-    grasp_xy = xy[mh].mean(0) if mh.any() else (pa if handle_is_a else pb)
-    tip_xy = cen + s_t * u + t_tip * v
-    # Refine shaft_dir on the straight handle-half so L-hook bend does not skew grasp yaw
-    m_half = (s <= 0.0) if handle_is_a else (s >= 0.0)
-    if m_half.sum() >= 6:
-        pts_h = xy[m_half]
-        cov_h = np.cov((pts_h - pts_h.mean(0)).T) + np.eye(2) * 1e-9
-        _, ev_h = np.linalg.eigh(cov_h)
-        u_h = ev_h[:, 1]
-        if float(np.dot(u_h, shaft_dir)) < 0:
-            u_h = -u_h
-        shaft_dir = u_h
-    tip_vec = tip_xy - grasp_xy
-    L_along = float(np.dot(tip_vec, shaft_dir))
-    hook_bend_vec = tip_vec - L_along * shaft_dir
-    return {
-        "handle_xy": grasp_xy.tolist(),
-        "grasp_xy": grasp_xy.tolist(),
-        "tip_xy": tip_xy.tolist(),
-        "shaft_dir": shaft_dir.tolist(),
-        "L_tool": float(max(0.05, abs(L_along))),
-        "hook_bend_vec": hook_bend_vec.tolist(),
-        "kind_geom": kind_geom,
-        "w_ends": [round(wa, 4), round(wb, 4)],
-        "yaw": float(math.atan2(shaft_dir[1], shaft_dir[0])),
-    }
+def render_annotated_reset(front_rgb, front_ext, wrist_rgb, wrist_ext,
+                           scene: SceneState, candidates: list[CandidateItem],
+                           K_front=None, K_wrist=None, scale: int = 2) -> Image.Image:
+    """Render side-by-side front + wrist annotated reset image with numbered candidates, C (cube), T (target)."""
+    Kf = DEFAULT_K if K_front is None else np.asarray(K_front, dtype=float)
+    Kw = DEFAULT_K if K_wrist is None else np.asarray(K_wrist, dtype=float)
+    panels = []
+    for name, rgb, ext, K in [("FRONT (exec reset)", front_rgb, front_ext, Kf),
+                              ("WRIST (exec reset, top-down)", wrist_rgb, wrist_ext, Kw)]:
+        if rgb is None:
+            continue
+        im = Image.fromarray(np.asarray(rgb, dtype=np.uint8)).resize((rgb.shape[1] * scale, rgb.shape[0] * scale))
+        dr = ImageDraw.Draw(im)
+        dr.rectangle([0, 0, im.width, 18], fill=(0, 0, 0))
+        dr.text((4, 2), name, fill=(255, 255, 0))
+        if ext is not None:
+            # Mark cube C and target T
+            if scene.cube_xy is not None:
+                uv = _project_world_to_pixel(np.array([scene.cube_xy[0], scene.cube_xy[1], 0.025]), K, ext, rgb.shape[1], rgb.shape[0])
+                if uv:
+                    u, v = uv[0] * scale, uv[1] * scale
+                    dr.ellipse([u - 10, v - 10, u + 10, v + 10], outline=(255, 80, 80), width=2)
+                    dr.rectangle([u + 8, v - 10, u + 22, v + 4], fill=(180, 0, 0))
+                    dr.text((u + 11, v - 9), "C", fill=(255, 255, 255))
+            if scene.target_xy is not None:
+                uv = _project_world_to_pixel(np.array([scene.target_xy[0], scene.target_xy[1], 0.008]), K, ext, rgb.shape[1], rgb.shape[0])
+                if uv:
+                    u, v = uv[0] * scale, uv[1] * scale
+                    dr.ellipse([u - 10, v - 10, u + 10, v + 10], outline=(220, 80, 255), width=2)
+                    dr.rectangle([u + 8, v - 10, u + 22, v + 4], fill=(130, 0, 180))
+                    dr.text((u + 11, v - 9), "T", fill=(255, 255, 255))
+            # Mark every numbered candidate
+            for c in candidates:
+                uv = _project_world_to_pixel(np.array([c.xy[0], c.xy[1], min(c.z, 0.12)]), K, ext, rgb.shape[1], rgb.shape[0])
+                if uv:
+                    u, v = uv[0] * scale, uv[1] * scale
+                    dr.ellipse([u - 11, v - 11, u + 11, v + 11], outline=(0, 255, 255), width=2)
+                    tag = f"#{c.cid}"
+                    dr.rectangle([u - 10, v - 24, u + 14, v - 10], fill=(0, 0, 0))
+                    dr.text((u - 8, v - 23), tag, fill=(0, 255, 255))
+        panels.append(im)
+    if not panels:
+        return Image.new("RGB", (256, 256), (0, 0, 0))
+    total_w = sum(p.width for p in panels)
+    max_h = max(p.height for p in panels)
+    out = Image.new("RGB", (total_w, max_h), (0, 0, 0))
+    x = 0
+    for p in panels:
+        out.paste(p, (x, 0))
+        x += p.width
+    return out
 
 
-def extract_cue_geometry(xyz: np.ndarray, cube_xy=None) -> dict[str, Any]:
-    """Extract butt grasp point, grasp height, bridge pivot, and cue axis from elevated cue cloud.
+def render_video_sheet(front_frames: np.ndarray, wrist_frames: Optional[np.ndarray],
+                       indices: list[int], eef: Optional[np.ndarray], finger: Optional[np.ndarray]) -> Image.Image:
+    """Render 8-frame conditioning video evidence sheet (front on top row, wrist on bottom row if available)."""
+    picks = indices[:8]
+    if not picks:
+        return Image.new("RGB", (256, 256), (0, 0, 0))
+    h, w = front_frames[0].shape[:2]
+    cols = min(4, len(picks))
+    rows_f = (len(picks) + cols - 1) // cols
+    has_w = wrist_frames is not None and len(wrist_frames) == len(front_frames)
+    # 2 rows of 4 front frames + 1 row of 4 key wrist frames (if available)
+    n_w_picks = min(4, len(picks)) if has_w else 0
+    total_rows = rows_f + (1 if n_w_picks else 0)
+    canvas = Image.new("RGB", (cols * w, total_rows * h + 20), (15, 15, 15))
+    dr = ImageDraw.Draw(canvas)
+    dr.text((6, 3), "CONDITIONING VIDEO KEY FRAMES (front top, wrist bottom)", fill=(255, 255, 0))
+    for i, idx in enumerate(picks):
+        r, c = divmod(i, cols)
+        x0, y0 = c * w, r * h + 20
+        canvas.paste(Image.fromarray(np.asarray(front_frames[idx], dtype=np.uint8)), (x0, y0))
+        lbl = f"t={idx}"
+        if eef is not None and idx < len(eef):
+            lbl += f" z={eef[idx,2]:.2f}"
+        if finger is not None and idx < len(finger):
+            lbl += f" f={finger[idx]:.2f}"
+        dr.rectangle([x0, y0, x0 + w, y0 + 16], fill=(0, 0, 0))
+        dr.text((x0 + 3, y0 + 1), lbl, fill=(255, 255, 255))
+    if n_w_picks:
+        w_picks = [picks[0], picks[len(picks) // 3], picks[(2 * len(picks)) // 3], picks[-1]]
+        for c, idx in enumerate(w_picks[:cols]):
+            x0, y0 = c * w, rows_f * h + 20
+            canvas.paste(Image.fromarray(np.asarray(wrist_frames[idx], dtype=np.uint8)), (x0, y0))
+            dr.rectangle([x0, y0, x0 + w, y0 + 16], fill=(0, 0, 0))
+            dr.text((x0 + 3, y0 + 1), f"WRIST t={idx}", fill=(0, 255, 255))
+    return canvas
 
-    Empirically measured on the cue demos: the tallest end (z >= 0.08m, top ~0.14m) is the butt
-    holder/grasp point, and the cue slopes down toward the bridge (~0.08-0.095m ahead) and tip.
+
+def _detect_demo_cube_pos(front_rgb, front_depth, front_ext, ramp=None, prev_xy=None, allow_elevated=True, K_front=None):
+    pf, vf = unproject_view(front_depth, K_front, front_ext)
+    if not vf.any():
+        return None, 0.0
+    from tasks.mc_perception import _detect_cube, _estimate_wb_gain
+    gain = _estimate_wb_gain(front_rgb, pf, vf)
+    rgb = np.clip(front_rgb.astype(float) * gain[None, None, :], 0, 255)
+    return _detect_cube(pf[vf], rgb[vf], ramp, None, prev_xy=prev_xy, allow_elevated=allow_elevated)
+
+
+def analyze_conditioning_video(demo_frames: dict, exec_scene: SceneState,
+                               K_front=None, K_wrist=None) -> VideoAnalysis:
+    """Analyze conditioning video kinematics + geometry to classify method and extract physics priors.
+
+    demo_frames keys: rgb (T,H,W,3), depth (T,H,W), extrinsic (T,3,4), wrist (T,H,W,3)?,
+                      wrist_depth (T,H,W)?, wrist_extrinsic (T,3,4)?, eef (T,6), finger (T,), timestamps (T,)?.
     """
-    if len(xyz) < 8:
-        return {}
-    xy = xyz[:, :2]
-    z = xyz[:, 2]
-    hi_mask = z > 0.022
-    pts_hi = xy[hi_mask] if hi_mask.sum() >= 6 else xy
-    cov = np.cov((pts_hi - pts_hi.mean(0)).T) + np.eye(2) * 1e-9
-    _, evec = np.linalg.eigh(cov)
-    u = evec[:, 1]
+    rgb = demo_frames.get("rgb")
+    depth = demo_frames.get("depth")
+    ext = demo_frames.get("extrinsic")
+    wrist = demo_frames.get("wrist")
+    wdepth = demo_frames.get("wrist_depth")
+    wext = demo_frames.get("wrist_extrinsic")
+    eef = demo_frames.get("eef")
+    finger = demo_frames.get("finger")
+    ts_s = demo_frames.get("timestamps")
 
-    # Tallest region (z >= 0.075) is the butt grasp stand
-    z_butt = max(0.075, float(np.quantile(z, 0.88)))
-    butt_pts = xy[z >= z_butt]
-    grasp_xy = butt_pts.mean(0) if len(butt_pts) >= 2 else xy.mean(0)
+    T = len(rgb) if rgb is not None else 0
+    if T < 3 or eef is None or finger is None:
+        return VideoAnalysis(method="grasp_putdown" if not exec_scene.is_plus else "hook",
+                             confidence=0.2, margin_ok=False, reasons=["short_or_missing_video"])
 
-    # Orient u from grasp_xy toward the lower tip (or toward cube_xy)
-    s = (xy - grasp_xy) @ u
-    pos_z = float(np.median(z[s > 0.05])) if (s > 0.05).any() else 9.0
-    neg_z = float(np.median(z[s < -0.05])) if (s < -0.05).any() else 9.0
-    if cube_xy is not None:
-        cxy = np.asarray(cube_xy, dtype=float)[:2]
-        if float(np.dot(cxy - grasp_xy, u)) < 0:
-            u = -u
-    elif neg_z < pos_z:
-        u = -u
+    eef = np.asarray(eef, dtype=float)
+    finger = np.asarray(finger, dtype=float).reshape(-1)
+    p = eef[:, :3]
+    rpy = eef[:, 3:6] if eef.shape[1] >= 6 else np.zeros((T, 3))
 
-    # Bridge/pivot sits ~0.085m ahead of grasp_xy along u (local height ~0.046m)
-    s2 = (xy - grasp_xy) @ u
-    bridge_mask = (s2 > 0.055) & (s2 < 0.13) & (z > 0.032) & (z < 0.065)
-    if bridge_mask.sum() >= 4:
-        pivot_xy = xy[bridge_mask].mean(0)
+    # Effective dt between retained video frames (handles <=512 subsampling!)
+    if ts_s is not None and len(ts_s) == T:
+        dts = np.maximum(np.diff(np.asarray(ts_s, dtype=float)), 0.01)
     else:
-        pivot_xy = grasp_xy + 0.090 * u
-    L_pivot = float(np.clip(np.linalg.norm(pivot_xy - grasp_xy), 0.07, 0.115))
-    return {
-        "pivot_xy": pivot_xy.tolist(),
-        "grasp_xy": grasp_xy.tolist(),
-        "grasp_z": 0.115,
-        "shaft_dir": u.tolist(),
-        "yaw": float(math.atan2(u[1], u[0])),
-        "L_pivot": L_pivot,
-    }
+        dts = np.full(T - 1, 0.05, dtype=float)
+    raw_spd = np.concatenate([[0.0], np.linalg.norm(np.diff(p, axis=0), axis=1) / dts])
+    # Mask teleport/reset jumps (> 1.5 m/s) and boundary artifacts
+    valid_spd = raw_spd.copy()
+    valid_spd[valid_spd > 1.5] = 0.0
+    if len(valid_spd) > 12:
+        valid_spd[:4] = 0.0
+        valid_spd[-4:] = 0.0
+    speeds = valid_spd
+    peak_speed = float(np.max(speeds))
+    t_peak_speed = int(np.argmax(speeds))
 
+    # Parse demo t=0 scene!
+    d0_rgb = rgb[0]
+    d0_dep = depth[0] if depth is not None else None
+    d0_ext = ext[0] if ext is not None else None
+    d0_w = wrist[0] if wrist is not None else None
+    d0_wd = wdepth[0] if wdepth is not None else None
+    d0_we = wext[0] if wext is not None else None
+    demo_scene = parse_scene(d0_rgb, d0_dep, d0_ext, d0_w, d0_wd, d0_we, K_front, K_wrist)
 
-def extract_ramp_geometry(xyz: np.ndarray, sc_front: pg.Scene | None = None) -> dict[str, Any]:
-    """Extract high end, low end, slope direction, and height lookup from blue ramp."""
-    if len(xyz) < 15:
-        return {}
-    xy, z = xyz[:, :2], xyz[:, 2]
-    top = float(np.quantile(z, 0.96))
-    hi_m = z >= max(0.04, np.quantile(z, 0.85))
-    lo_m = (z >= 0.015) & (z <= max(0.03, np.quantile(z, 0.30)))
-    hi_xy = xy[hi_m].mean(0) if hi_m.any() else xy.mean(0)
-    lo_xy = xy[lo_m].mean(0) if lo_m.any() else xy.mean(0)
-    slope_dir = _unit(lo_xy - hi_xy)
-    return {
-        "xy": xy.mean(0).tolist(),
-        "top": top,
-        "hi_xy": hi_xy.tolist(),
-        "lo_xy": lo_xy.tolist(),
-        "slope_dir": slope_dir.tolist(),
-        "pts": xyz,
-    }
+    dist_demo_ct = 0.20
+    dir_demo_ct = np.array([1.0, 0.0])
+    if demo_scene.cube_xy is not None and demo_scene.target_xy is not None:
+        dv = demo_scene.target_xy - demo_scene.cube_xy
+        dist_demo_ct = float(np.linalg.norm(dv))
+        if dist_demo_ct > 1e-4:
+            dir_demo_ct = dv / dist_demo_ct
 
+    # Detect gripper close and reopen events (hysteresis on finger opening)
+    t_close = None
+    for t in range(1, T):
+        if finger[t - 1] > 0.028 and finger[t] <= 0.028:
+            # Verify stays closed
+            w_end = min(T, t + 6)
+            if float(np.median(finger[t:w_end])) < 0.030:
+                t_close = t
+                break
+    if t_close is None:
+        # Fallback: first step finger drops below 0.032
+        below = np.where(finger < 0.032)[0]
+        if len(below):
+            t_close = int(below[0])
 
-def ramp_height_at(ramp: dict, xy) -> float:
-    """Estimate ramp height at `(x, y)` from its point cloud."""
-    pts = ramp.get("pts")
-    if pts is None or len(pts) == 0:
-        return 0.06
-    p = np.asarray(xy, dtype=float)[:2]
-    d2 = np.sum((pts[:, :2] - p) ** 2, axis=1)
-    m = d2 <= 0.025 ** 2
-    if m.any():
-        return float(np.quantile(pts[m, 2], 0.90))
-    idx = int(np.argmin(d2))
-    return float(pts[idx, 2])
+    t_open = None
+    if t_close is not None:
+        for t in range(t_close + 5, T):
+            if finger[t - 1] < 0.030 and finger[t] >= 0.030:
+                w_end = min(T, t + 5)
+                if float(np.median(finger[t:w_end])) > 0.032:
+                    t_open = t
+                    break
 
+    f_held = float(np.median(finger[t_close + 2 : min(T, t_close + 20)])) if t_close is not None else 0.04
+    p_close = p[t_close] if t_close is not None else p[T // 3]
+    z_close = float(p_close[2])
+    max_pitch = float(np.max(np.abs(rpy[:, 1]))) if eef.shape[1] >= 6 else 0.0
 
-def merge_tool_chain(fr_front: pg.Frame, sc_front: pg.Scene, seed_xy, seed_dir=None, exclude_xy=()):
-    """Merge colinear touching/split pieces of a segmented tool (e.g. teal handle + thin shaft + peach tip)."""
-    sxy = np.asarray(seed_xy, dtype=float)[:2]
-    ex = [np.asarray(p, dtype=float)[:2] for p in exclude_xy if p is not None]
-    best = min(sc_front.objects, key=lambda o: np.linalg.norm(np.array(o.xy) - sxy), default=None)
-    if best is None:
-        return np.zeros((0, 3)), np.zeros((0, 3))
-    xyz_all, rgb_all = _obj_cloud(fr_front, sc_front, best.id)
-    if len(xyz_all) < 6 or best.width >= 0.065:
-        return xyz_all, rgb_all
-    if seed_dir is not None:
-        u = _unit(np.asarray(seed_dir, dtype=float)[:2])
-    else:
-        xy = xyz_all[:, :2]
-        cov = np.cov((xy - xy.mean(0)).T) + np.eye(2) * 1e-9
-        _, evec = np.linalg.eigh(cov)
-        u = evec[:, 1]
-    v = np.array([-u[1], u[0]])
-    clouds, rgbs = [xyz_all], [rgb_all]
-    # Iteratively chain pieces within 4.5cm gap of current cloud & aligned along tool axis
-    changed = True
-    used = {best.id}
-    while changed:
-        changed = False
-        cur_xy = np.vstack(clouds)[:, :2]
-        for o in sc_front.objects:
-            if o.id in used or o.area > 0.011 or o.top > 0.065 or o.top < 0.012:
-                continue
-            oxy = np.array(o.xy)
-            if any(np.linalg.norm(oxy - e) < 0.045 for e in ex):
-                continue
-            d = oxy - sxy
-            if abs(float(d @ u)) >= 0.36 or abs(float(d @ v)) >= 0.14:
-                continue
-            cx, cr = _obj_cloud(fr_front, sc_front, o.id)
-            if len(cx) == 0:
-                continue
-            # Tight lateral gate unless physically touching (< 2.8 cm) so hook L-bend merges
-            dmin = float(np.min(np.linalg.norm(cur_xy[:, None, :] - cx[None, ::4, :2], axis=-1)))
-            v_lim = 0.14 if dmin < 0.028 else 0.055
-            if abs(float(d @ v)) < v_lim and dmin < 0.045:
-                clouds.append(cx)
-                rgbs.append(cr)
-                used.add(o.id)
-                changed = True
-    return np.vstack(clouds), np.vstack(rgbs)
+    # Sample cube trajectory across ~18 evenly spaced frames after t_close (for lift/pull/push check)
+    cube_max_z = demo_scene.cube_z_max
+    first_move_dot = None
+    if depth is not None and ext is not None and demo_scene.cube_xy is not None:
+        start_t = t_close if t_close is not None else 0
+        sample_ts = np.unique(np.linspace(start_t, T - 1, min(22, max(2, T - start_t)), dtype=int))
+        prev_c = demo_scene.cube_xy.copy()
+        for t in sample_ts:
+            cxy, cz = _detect_demo_cube_pos(rgb[t], depth[t], ext[t], demo_scene.ramp, prev_xy=prev_c, allow_elevated=True, K_front=K_front)
+            if cxy is not None:
+                prev_c = cxy
+                cube_max_z = max(cube_max_z, cz)
+                if first_move_dot is None and np.linalg.norm(cxy - demo_scene.cube_xy) > 0.018:
+                    v_tc = cxy - p[t, :2]
+                    n_tc = float(np.linalg.norm(v_tc))
+                    if n_tc > 0.03:
+                        first_move_dot = float(np.dot(v_tc / n_tc, dir_demo_ct))
 
-
-
-
-def find_held_peach_tip_rgbd(
-    fr_front: pg.Frame, sc_front: pg.Scene, eef_xy, eef_z: float
-) -> np.ndarray | None:
-    """Locate the held hook's peach L-bend corner in world XY from elevated pre_lower RGB-D."""
-    if fr_front is None or fr_front.depth is None or fr_front.rgb is None:
-        return None
-    d_mm = np.asarray(fr_front.depth, dtype=float).squeeze()
-    if d_mm.size == 0 or not np.isfinite(d_mm).any():
-        return None
-    if float(np.nanmax(d_mm)) < 20.0:
-        d_mm = d_mm * 1000.0
-    world = pg.backproject(d_mm, fr_front.extrinsic, fr_front.K)
-    a, b, c = sc_front.plane
-    h = world[..., 2] - (a * world[..., 0] + b * world[..., 1] + c)
-    eef_xy = np.asarray(eef_xy, dtype=float)[:2]
-    r_ee = np.hypot(world[..., 0] - eef_xy[0], world[..., 1] - eef_xy[1])
-    valid = (
-        np.isfinite(h)
-        & (h >= max(0.065, float(eef_z) - 0.055))
-        & (h <= float(eef_z) + 0.055)
-        & (r_ee >= 0.14)
-        & (r_ee <= 0.38)
-    )
-    if sc_front.robot is not None and sc_front.robot.shape == h.shape:
-        valid &= ~sc_front.robot
-    rgb = np.asarray(fr_front.rgb, dtype=np.int16)
-    rr, gg, bb = rgb[..., 0], rgb[..., 1], rgb[..., 2]
-    peach = valid & (rr > 155) & (rr - bb > 40) & (gg > 85) & (rr > 1.15 * gg)
-    if int(peach.sum()) < 8:
-        return None
-    pts = world[peach][:, :2]
-    return np.median(pts, axis=0)
-
-
-def find_red_cube_rgbd(fr_front: pg.Frame, sc_front: pg.Scene, allow_height_only: bool = False) -> dict[str, Any] | None:
-    """Fallback when the red cube touches a peg/tool so depth segmentation merges them."""
-    if fr_front is None or fr_front.depth is None or fr_front.rgb is None:
-        return None
-    d_mm = np.asarray(fr_front.depth, dtype=float).squeeze()
-    if d_mm.size == 0 or not np.isfinite(d_mm).any():
-        return None
-    if float(np.nanmax(d_mm)) < 20.0:
-        d_mm = d_mm * 1000.0
-    world = pg.backproject(d_mm, fr_front.extrinsic, fr_front.K)
-    a, b, c = sc_front.plane
-    h = world[..., 2] - (a * world[..., 0] + b * world[..., 1] + c)
-    ok = (
-        np.isfinite(h)
-        & (world[..., 0] >= -0.48) & (world[..., 0] <= 0.40)
-        & (world[..., 1] >= -0.45) & (world[..., 1] <= 0.45)
-    )
-    if sc_front.robot is not None and sc_front.robot.shape == h.shape:
-        ok &= ~sc_front.robot
-    rgb = np.asarray(fr_front.rgb, dtype=float)
-    r, g, bch = rgb[..., 0], rgb[..., 1], rgb[..., 2]
-    mgb = np.maximum(g, bch)
-    mask = ok & (h >= 0.018) & (h <= 0.055) & (r > 60.0) & (r > 1.70 * np.maximum(mgb, 1.0)) & ((r - mgb) > 28.0)
-    if int(mask.sum()) < 8 and allow_height_only:
-        # Peg height is ~0.020m; cube top is ~0.040m (safe under grey lighting when no ramp/cue/ball)
-        mask = ok & (h >= 0.029) & (h <= 0.050)
-    if int(mask.sum()) < 8:
-        return None
-    lbl, n = ndimage.label(mask)
-    best = None
-    best_score = -1.0
-    for idx in range(1, n + 1):
-        m = lbl == idx
-        cnt = int(m.sum())
-        if cnt < 8:
-            continue
-        pts = world[m]
-        hs = h[m]
-        span = float(max(np.ptp(pts[:, 0]), np.ptp(pts[:, 1])))
-        if span > 0.09:
-            continue
-        sc = float(cnt) - 120.0 * abs(float(np.quantile(hs, 0.90)) - 0.040)
-        if sc > best_score:
-            best_score = sc
-            best = (pts, hs)
-    if best is None:
-        return None
-    pts, hs = best
-    return {
-        "id": -1,
-        "xy": [float(np.median(pts[:, 0])), float(np.median(pts[:, 1]))],
-        "top": float(np.quantile(hs, 0.90)),
-        "area": 0.0016,
-        "length": 0.04,
-        "width": 0.04,
-        "yaw": 0.0,
-        "shape": "box",
-        "colour": "red",
-    }
-
-
-def classify_scene(fr_front: pg.Frame, sc_front: pg.Scene, sc_merged: pg.Scene) -> dict[str, Any]:
-    """Identify cube, target, ball, ramp, cue, and tools from geometry-first detections."""
-    objs = list(sc_merged.objects)
-    target_cands = [o for o in objs if o.top <= 0.019 and 0.032 <= o.length <= 0.095 and 0.032 <= o.width <= 0.095]
-    if not target_cands:
-        sc_low = pg.detect(fr_front, **dict(MC_GEO_KW, h_min=0.003))
-        target_cands = [o for o in sc_low.objects if o.top <= 0.019 and 0.032 <= o.length <= 0.095 and 0.032 <= o.width <= 0.095]
-
-    def _target_score(o):
-        col = o.colour.get("name", "")
-        s = 0.0
-        if col in ("purple", "magenta", "violet", "pink"):
-            s += 2.0
-        if o.shape == "round":
-            s += 0.8
-        s += 0.5 - 30.0 * abs(o.top - 0.008)
-        return s
-
-    target = max(target_cands, key=_target_score, default=None)
-
-    ramp_cands = [o for o in objs if o.area > 0.011 and o.top > 0.055 and o.width > 0.085]
-    ramp_obj = max(ramp_cands, key=lambda o: o.area, default=None)
-
-    compact = [
-        o for o in objs
-        if o is not target and o is not ramp_obj
-        and 0.028 <= o.length <= 0.095 and 0.028 <= o.width <= 0.095
-        and 0.025 <= o.top <= 0.068 and (o.length / max(o.width, 1e-6)) < 1.8
-    ]
-
-    def _cube_score(o):
-        col = o.colour.get("name", "")
-        s = 0.0
-        if col == "red":
-            s += 2.5
-        elif col in ("orange", "magenta") and o.top < 0.046:
-            s += 0.8
-        if col == "yellow":
-            s -= 1.5
-        if o.shape in ("box", "irregular"):
-            s += 0.3
-        s += 0.5 - 20.0 * abs(o.top - 0.040)
-        return s
-
-    cube = max(compact, key=_cube_score, default=None)
-
-    def _ball_score(o):
-        if o is cube:
-            return -999.0
-        col = o.colour.get("name", "")
-        s = 0.0
-        if col == "yellow":
-            s += 2.5
-        if o.shape == "round":
-            s += 0.8
-        if 0.035 <= o.top <= 0.065:
-            s += 0.4
-        return s
-
-    ball_cands = [o for o in compact if o is not cube]
-    ball = max(ball_cands, key=_ball_score, default=None)
-    if ball is not None and _ball_score(ball) < 0.5:
-        ball = None
-
-    cue_cands = [
-        o for o in objs
-        if o is not ramp_obj and o is not cube and o is not target and o is not ball
-        and o.top > 0.075 and o.length > 0.14 and o.width < 0.11
-    ]
-    cue_obj = max(cue_cands, key=lambda o: o.top, default=None)
-
-    used_ids = {id(x) for x in (target, ramp_obj, cube, ball, cue_obj) if x is not None}
-    tool_objs = [
-        o for o in objs
-        if id(o) not in used_ids and o.length >= 0.070 and o.top >= 0.012
-    ]
-
-    def _cloud_for(o):
-        best_f = min(sc_front.objects, key=lambda f: np.linalg.norm(np.array(f.xy) - np.array(o.xy)), default=None)
-        if best_f is not None and np.linalg.norm(np.array(best_f.xy) - np.array(o.xy)) < 0.06:
-            xyz, rgb = _obj_cloud(fr_front, sc_front, best_f.id)
-            if len(xyz) >= 6:
-                return xyz, rgb
-        return _heightmap_cloud(sc_front, o.xy, max(0.08, 0.6 * o.length)), None
-
-    ramp_info = None
-    if ramp_obj is not None:
-        r_xyz, _ = _cloud_for(ramp_obj)
-        ramp_info = extract_ramp_geometry(r_xyz, sc_front)
-        if ramp_info:
-            ramp_info["id"] = ramp_obj.id
-
-    cue_info = None
-    if cue_obj is not None:
-        c_xyz, _ = _cloud_for(cue_obj)
-        cue_info = extract_cue_geometry(c_xyz, cube_xy=cube.xy if cube else None)
-        if cue_info:
-            cue_info["id"] = cue_obj.id
-            cue_info["xy"] = list(cue_obj.xy)
-            cue_info["top"] = cue_obj.top
-
-    tools = []
-    for o in tool_objs:
-        if o.area > 0.0045 and o.width > 0.070 and o.top < 0.065:
-            sc_split = pg.detect(fr_front, **dict(MC_GEO_KW, expected_area=0.0026))
-            near = [so for so in sc_split.objects if np.linalg.norm(np.array(so.xy) - np.array(o.xy)) < 0.12 and so.length >= 0.070]
-            if len(near) >= 2:
-                for so in near:
-                    s_xyz, s_rgb = _obj_cloud(fr_front, sc_split, so.id)
-                    tg = extract_tool_geometry(s_xyz, s_rgb)
-                    if tg:
-                        tg.update(id=o.id, xy=list(so.xy), top=so.top, length=so.length, width=so.width,
-                                  colour=so.colour.get("name", "unknown"))
-                        tools.append(tg)
-                continue
-        t_xyz, t_rgb = _cloud_for(o)
-        tg = extract_tool_geometry(t_xyz, t_rgb)
-        if tg:
-            tg.update(id=o.id, xy=list(o.xy), top=o.top, length=o.length, width=o.width,
-                      colour=o.colour.get("name", "unknown"))
-            tools.append(tg)
-
-    def _pack_simple(o):
-        if o is None:
-            return None
-        return {"id": o.id, "xy": [float(o.xy[0]), float(o.xy[1])], "top": float(o.top),
-                "area": float(o.area), "length": float(o.length), "width": float(o.width),
-                "yaw": float(o.yaw), "shape": o.shape, "colour": o.colour.get("name", "unknown")}
-
-    cube_out = _pack_simple(cube)
-    if cube_out is None:
-        cube_out = find_red_cube_rgbd(fr_front, sc_front, allow_height_only=(ramp_obj is None and cue_obj is None and ball is None))
-    return {
-        "cube": cube_out,
-        "target": _pack_simple(target),
-        "ball": _pack_simple(ball),
-        "ramp": ramp_info,
-        "cue": cue_info,
-        "tools": tools,
-        "n_objs": len(objs),
-    }
-
-
-def analyze_video(rgb: np.ndarray, depth: np.ndarray, eef: np.ndarray, gripper: np.ndarray,
-                  extrinsics: np.ndarray, n_vid: int, joints: np.ndarray | None = None) -> dict[str, Any]:
-    """Mechanically classify the demonstrated method from conditioning-video frames & kinematics."""
-    if n_vid < 5:
-        return {"method": "hook", "confidence": "low", "reasons": ["too few video frames"], "key_frames": [0]}
-
-    g_w = gripper[:n_vid, 0] if gripper.ndim == 2 else gripper[:n_vid]
-    eef_v = eef[:n_vid]
-    ev = asr.gripper_events(g_w, closed=0.034, min_len=2)
-    grasps = [t for t, k in ev if k == "grasp"]
-    releases = [t for t, k in ev if k == "release"]
-
-    dp = np.linalg.norm(np.diff(eef_v[:, :3], axis=0), axis=1)
-    max_dp = float(np.nanmax(dp)) if len(dp) else 0.0
-    max_pitch = float(np.nanmax(np.abs(eef_v[:, 4]))) if eef_v.shape[1] >= 5 else 0.0
-
-    q0 = joints[0] if joints is not None and len(joints) > 0 else np.zeros(7)
-    fr0 = pg.Frame(rgb=rgb[0], depth=depth[0].astype(float), extrinsic=extrinsics[0], K=None,
-                   q=q0, eef=eef_v[0], finger=float(g_w[0]), cam="front", step=0)
-    sc0 = pg.detect(fr0, **MC_GEO_KW)
-    sc0_ns = pg.detect(fr0, **dict(MC_GEO_KW, split=False))
-    info0 = classify_scene(fr0, sc0, sc0)
-
-    cube0 = info0["cube"]
-    ball0 = info0["ball"]
-    ramp0 = info0["ramp"]
-    cue0 = info0["cue"]
-
-    has_grasp = len(grasps) > 0
-    t_grasp = grasps[0] if has_grasp else None
-    grasp_xyz = eef_v[t_grasp, :3].tolist() if t_grasp is not None else None
-    post_max_z = float(np.nanmax(eef_v[t_grasp:, 2])) if t_grasp is not None else float(np.nanmax(eef_v[:, 2]))
-
-    releases_after = [t for t in releases if t_grasp is None or t > t_grasp]
-    has_release = len(releases_after) > 0
-    t_rel = releases_after[0] if has_release else None
-    rel_xyz = eef_v[t_rel, :3].tolist() if t_rel is not None else None
-
-    grasped_role = "none"
-    grasped_tool = None
-    if grasp_xyz is not None:
-        gxy = np.array(grasp_xyz[:2])
-        best_d = 0.09
-        if cube0 and np.linalg.norm(gxy - np.array(cube0["xy"])) < best_d:
-            best_d = float(np.linalg.norm(gxy - np.array(cube0["xy"])))
-            grasped_role = "cube"
-        if ball0 and np.linalg.norm(gxy - np.array(ball0["xy"])) < best_d:
-            best_d = float(np.linalg.norm(gxy - np.array(ball0["xy"])))
-            grasped_role = "ball"
-        if cue0 and np.linalg.norm(gxy - np.array(cue0["grasp_xy"])) < 0.11:
-            grasped_role = "cue"
-        for tl in info0["tools"]:
-            d_t = min(np.linalg.norm(gxy - np.array(tl["grasp_xy"])),
-                      np.linalg.norm(gxy - np.array(tl["xy"])))
-            if d_t < 0.12 and grasped_role not in ("cube", "ball", "cue"):
-                grasped_role = "tool"
-                grasped_tool = tl
+    # Build key frame indices (8 informative frames for VLM evidence sheet!)
+    k_set = {0, T - 1}
+    if t_close is not None:
+        k_set.add(max(0, t_close - 2))
+        k_set.add(min(T - 1, t_close + 6))
+    if t_open is not None:
+        k_set.add(max(0, t_open - 2))
+        k_set.add(min(T - 1, t_open + 6))
+    k_set.add(t_peak_speed)
+    for frac in (0.35, 0.55, 0.75, 0.90):
+        k_set.add(int(round(frac * (T - 1))))
+    key_indices = sorted(k_set)
+    if len(key_indices) > 8:
+        pick = np.linspace(0, len(key_indices) - 1, 8, dtype=int)
+        key_indices = [key_indices[i] for i in pick]
 
     reasons = []
-    method = "hook"
-    confidence = "medium"
+    # ==================== ORIGINAL ROBOMME (3 ways) ====================
+    if not exec_scene.is_plus and not demo_scene.is_plus:
+        # 3 ways: grasp_putdown, peg_push, gripper_push
+        d_cube = float(np.linalg.norm(p_close[:2] - demo_scene.cube_xy)) if demo_scene.cube_xy is not None else 9.9
+        d_peg = min((float(np.linalg.norm(p_close[:2] - t.handle_xy)) for t in demo_scene.tools), default=9.9)
+        reasons.append(f"orig: z_close={z_close:.3f} f_held={f_held:.4f} d_cube={d_cube:.3f} d_peg={d_peg:.3f} t_open={t_open}")
+        if f_held < 0.005 and z_close > 0.05:
+            # Closed empty gripper in mid-air -> gripper_push!
+            return VideoAnalysis(method="gripper_push", confidence=0.95, margin_ok=True, reasons=reasons,
+                                 dist_demo_ct=dist_demo_ct, grasp_z_demo=z_close, key_indices=key_indices)
+        if f_held < 0.005 and d_cube > 0.055 and d_peg > 0.065:
+            return VideoAnalysis(method="gripper_push", confidence=0.90, margin_ok=True, reasons=reasons,
+                                 dist_demo_ct=dist_demo_ct, grasp_z_demo=z_close, key_indices=key_indices)
+        if d_peg < d_cube and d_peg < 0.08:
+            return VideoAnalysis(method="peg_push", confidence=0.95, margin_ok=True, reasons=reasons,
+                                 dist_demo_ct=dist_demo_ct, grasp_z_demo=z_close, key_indices=key_indices)
+        if d_cube < 0.07 and (f_held > 0.012 or cube_max_z > 0.075):
+            return VideoAnalysis(method="grasp_putdown", confidence=0.95, margin_ok=True, reasons=reasons,
+                                 dist_demo_ct=dist_demo_ct, grasp_z_demo=z_close, key_indices=key_indices)
+        # Fallback on finger width & cube lift
+        if cube_max_z > 0.08:
+            return VideoAnalysis(method="grasp_putdown", confidence=0.80, margin_ok=True, reasons=reasons,
+                                 dist_demo_ct=dist_demo_ct, grasp_z_demo=z_close, key_indices=key_indices)
+        if f_held < 0.006:
+            return VideoAnalysis(method="gripper_push", confidence=0.80, margin_ok=True, reasons=reasons,
+                                 dist_demo_ct=dist_demo_ct, grasp_z_demo=z_close, key_indices=key_indices)
+        return VideoAnalysis(method="peg_push", confidence=0.70, margin_ok=False, reasons=reasons + ["weak_orig_margin"],
+                             dist_demo_ct=dist_demo_ct, grasp_z_demo=z_close, key_indices=key_indices)
 
-    if grasp_xyz is not None and grasp_xyz[2] > 0.070 and max_dp > 0.020:
-        method = "cue"
-        confidence = "high"
-        reasons.append(f"elevated grasp z={grasp_xyz[2]:.3f} + fast stroke max_dp={max_dp:.3f}")
-    elif grasped_role == "ball" or (
-        has_release and rel_xyz is not None and rel_xyz[2] > 0.038 and ramp0 is not None
-        and np.linalg.norm(np.array(rel_xyz[:2]) - np.array(ramp0["xy"])) < 0.22
-    ):
-        method = "ball"
-        confidence = "high"
-        reasons.append(f"grasped={grasped_role}, released over ramp at z={rel_xyz[2] if rel_xyz else 0:.3f}")
-    elif max_pitch > 0.22 and post_max_z > 0.13 and grasped_role != "cube":
-        method = "scoop"
-        confidence = "high"
-        reasons.append(f"scoop tilt max_pitch={max_pitch:.2f} rad, lift z={post_max_z:.2f}")
-    elif (not has_grasp and float(np.min(g_w)) > 0.032) or (
-        grasped_role == "cube" and post_max_z < 0.065
-    ) or (not has_grasp):
-        if grasp_xyz is not None and post_max_z < 0.065:
-            method = "gripper_push"
-            confidence = "high"
-            reasons.append(f"low close near cube z_max={post_max_z:.3f}")
-        elif not has_grasp and float(np.min(g_w)) < 0.030:
-            method = "gripper_push"
-            confidence = "medium"
-            reasons.append("closed gripper briefly for push")
-        else:
-            method = "gripper_push"
-            confidence = "low"
-            reasons.append("no tool grasp detected")
-    elif grasped_role == "cube" and post_max_z >= 0.065:
-        method = "grasp_putdown"
-        confidence = "high"
-        reasons.append(f"grasped cube and lifted z={post_max_z:.3f}")
-    elif grasped_role == "tool" and grasped_tool is not None:
-        # Original RoboMME has <= 4 objects (cube, target, 1 solid orange/red peg, no ramp/ball)
-        if info0["n_objs"] <= 4 and len(info0["tools"]) == 1 and ball0 is None and ramp0 is None and grasped_tool["colour"] in ("red", "orange"):
-            method = "peg_push"
-            confidence = "high"
-            reasons.append(f"single original peg L={grasped_tool['length']:.3f}, n={info0['n_objs']}")
-        else:
-            # Check whole unsplit tool geometry near grasp_xyz
-            ns_match = min(sc0_ns.objects, key=lambda o: np.linalg.norm(np.array(o.xy) - np.array(grasp_xyz[:2])), default=None)
-            kind_ns = grasped_tool["kind_geom"]
-            if ns_match is not None and ns_match.area < 0.012:
-                ns_xyz, ns_rgb = _obj_cloud(fr0, sc0_ns, ns_match.id)
-                tg_ns = extract_tool_geometry(ns_xyz, ns_rgb)
-                if tg_ns:
-                    kind_ns = tg_ns["kind_geom"]
-            if kind_ns == "hook":
-                method = "hook"
-                confidence = "medium" if len(info0["tools"]) > 1 else "high"
-                reasons.append("tool L-bend geom=hook")
-            elif kind_ns == "scoop":
-                method = "scoop"
-                confidence = "medium"
-                reasons.append("tool wide pan geom=scoop")
+    # ==================== ROBOMME-PLUS (5 methods: hook, poke, scoop, ball, cue) ====================
+    scores = {m: 0.0 for m in ("hook", "poke", "scoop", "ball", "cue")}
+    h_drop_demo, s_rel_demo, dz_rel_demo = None, None, 0.025
+    v_demo_peak, stroke_len_demo = None, None
+    load_pitch_demo, dump_pitch_demo = 0.14, 0.33
+
+    # 1. Cue cues: elevated grasp (z > 0.075), high peak speed (> 0.42 m/s), near demo cue grip
+    if z_close > 0.075:
+        scores["cue"] += 4.0
+        reasons.append(f"z_close={z_close:.3f}>0.075(+cue)")
+    if peak_speed > 0.42:
+        scores["cue"] += 3.0
+        reasons.append(f"peak_v={peak_speed:.2f}>0.42(+cue)")
+    if demo_scene.cue is not None and np.linalg.norm(p_close[:2] - demo_scene.cue.grip_xy) < 0.07:
+        scores["cue"] += 3.5
+        reasons.append("p_close_near_demo_cue(+cue)")
+    if scores["cue"] > 3.0:
+        v_demo_peak = peak_speed
+        p_pre = p[max(0, t_peak_speed - 5), :2]
+        p_post = p[min(T - 1, t_peak_speed + 8), :2]
+        stroke_len_demo = float(np.linalg.norm(p_post - p_pre))
+
+    # 2. Ball cues: gripper opens mid-video (t_open), near demo ball, release over demo ramp
+    if t_open is not None and t_open < T - 10:
+        scores["ball"] += 4.0
+        reasons.append(f"t_open={t_open}(+ball)")
+        p_open = p[t_open]
+        if demo_scene.ramp is not None:
+            s_rel_demo = float(np.dot(p_open[:2] - demo_scene.ramp.toe_xy, demo_scene.ramp.uphill))
+            z_surf = demo_scene.ramp.z_at(p_open[:2])
+            if 0.005 < z_surf < demo_scene.ramp.z_max + 0.03:
+                h_drop_demo = float(z_surf)
+                dz_rel_demo = float(np.clip(p_open[2] - z_surf, 0.018, 0.045))
+                scores["ball"] += 2.0
+    if demo_scene.ball is not None and np.linalg.norm(p_close[:2] - demo_scene.ball.xy) < 0.06:
+        scores["ball"] += 3.5
+        reasons.append("p_close_near_demo_ball(+ball)")
+    if 0.017 <= f_held <= 0.034:
+        scores["ball"] += 1.0
+
+    # 3. Scoop cues: cube lifted off table (cube_max_z > 0.08), high dump pitch (> 0.22 rad), near demo scoop
+    if cube_max_z > 0.085:
+        scores["scoop"] += 3.5
+        reasons.append(f"cube_max_z={cube_max_z:.3f}(+scoop)")
+    if max_pitch > 0.22:
+        scores["scoop"] += 3.5
+        dump_pitch_demo = float(np.clip(max_pitch, 0.28, 0.38))
+        reasons.append(f"max_pitch={max_pitch:.2f}(+scoop)")
+    # Match p_close against demo handheld tools!
+    closest_tool = None
+    if demo_scene.tools:
+        closest_tool = min(demo_scene.tools, key=lambda t: float(np.linalg.norm(p_close[:2] - t.handle_xy)))
+        d_ctool = float(np.linalg.norm(p_close[:2] - closest_tool.handle_xy))
+        if d_ctool < 0.07 and closest_tool.kind in scores:
+            scores[closest_tool.kind] += 3.0
+            reasons.append(f"p_close_near_demo_{closest_tool.kind}(d={d_ctool:.3f})")
+
+    # 4. Hook vs Poke kinematic separation (tcp->cube vs cube->target dot product!)
+    if first_move_dot is not None:
+        reasons.append(f"first_move_dot={first_move_dot:+.2f}")
+        if first_move_dot < -0.35:
+            scores["hook"] += 4.0
+        elif first_move_dot > 0.35:
+            scores["poke"] += 4.0
+
+    # Also check execution scene availability as weak consistency check (0.5 bonus if present)
+    if exec_scene.cue is not None:
+        scores["cue"] += 0.5
+    if exec_scene.ball is not None and exec_scene.ramp is not None:
+        scores["ball"] += 0.5
+    for t in exec_scene.tools:
+        if t.kind in scores:
+            scores[t.kind] += 0.5
+
+    ranked = sorted(scores.items(), key=lambda kv: kv[1], reverse=True)
+    best_m, best_s = ranked[0]
+    sec_m, sec_s = ranked[1]
+    margin = best_s - sec_s
+    margin_ok = (best_s >= 3.5) and (margin >= 2.0)
+    conf = float(np.clip(margin / 5.0, 0.2, 0.99))
+    reasons.append(f"scores={ {k: round(v,1) for k,v in ranked[:3]} }")
+
+    return VideoAnalysis(
+        method=best_m,
+        confidence=conf,
+        margin_ok=margin_ok,
+        reasons=reasons,
+        dist_demo_ct=dist_demo_ct,
+        h_drop_demo=h_drop_demo,
+        s_rel_demo=s_rel_demo,
+        dz_rel_demo=dz_rel_demo,
+        v_demo_peak=v_demo_peak,
+        stroke_len_demo=stroke_len_demo,
+        grasp_z_demo=z_close,
+        load_pitch_demo=load_pitch_demo,
+        dump_pitch_demo=dump_pitch_demo,
+        key_indices=key_indices,
+    )
+
+
+def verify_with_vlm(ctx_or_dir, skill_dir: Path, demo_frames: dict,
+                    reset_front_rgb, reset_front_ext, reset_wrist_rgb, reset_wrist_ext,
+                    exec_scene: SceneState, candidates: list[CandidateItem],
+                    va: VideoAnalysis, calls: list, log,
+                    K_front=None, K_wrist=None,
+                    effort: str = "high", timeout: int = 110, max_calls: int = 6) -> VideoAnalysis:
+    """Proactive high-effort VLM verification of method and execution tool candidate binding.
+
+    Calls the LLM broker (`COMPASS_LLM_BROKER`, inline images) with `effort='high'`, `timeout=110s`.
+    Gracefully returns unchanged `va` if broker is unavailable (e.g. CloudML original RoboMME runs).
+    """
+    broker = os.environ.get("COMPASS_LLM_BROKER")
+    if not broker:
+        log("vlm verify skipped: COMPASS_LLM_BROKER not set")
+        return va
+    if len(calls) >= max_calls:
+        log(f"vlm verify skipped: call budget ({max_calls}) reached")
+        return va
+
+    out_dir = Path(ctx_or_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    sheet_path = out_dir / "mc_evidence_sheet.png"
+    reset_path = out_dir / "mc_reset_annotated.png"
+    summary_path = out_dir / "mc_summary.txt"
+
+    sheet_img = render_video_sheet(demo_frames["rgb"], demo_frames.get("wrist"),
+                                   va.key_indices, demo_frames.get("eef"), demo_frames.get("finger"))
+    sheet_img.save(sheet_path)
+    reset_img = render_annotated_reset(reset_front_rgb, reset_front_ext, reset_wrist_rgb, reset_wrist_ext,
+                                       exec_scene, candidates, K_front, K_wrist, scale=2)
+    reset_img.save(reset_path)
+
+    cand_lines = [f"  #{c.cid}: {c.desc}" for c in candidates] or ["  (no tool/ball/cue candidates detected)"]
+    summary = (
+        f"Execution scene depth-geometry summary (verify independently from images; labels may be wrong):\n"
+        f"  cube C: {np.round(exec_scene.cube_xy, 3).tolist() if exec_scene.cube_xy is not None else 'MISSING'}\n"
+        f"  target T: {np.round(exec_scene.target_xy, 3).tolist() if exec_scene.target_xy is not None else 'MISSING'}\n"
+        f"  ramp: {'present (grade=%.1f deg, L=%.2fm)' % (exec_scene.ramp.grade_deg, exec_scene.ramp.length_xy) if exec_scene.ramp else 'absent'}\n"
+        f"  candidates:\n" + "\n".join(cand_lines) + "\n"
+        f"  video kinematic telemetry: z_close={va.grasp_z_demo:.3f}m, v_peak={va.v_demo_peak or 0:.2f}m/s\n"
+    )
+    summary_path.write_text(summary)
+
+    prompt = (skill_dir / "compile_prompt.md").read_text() + "\n\n" + summary
+    schema_path = skill_dir / "compiled.schema.json"
+    images = [sheet_path, reset_path]
+    model = os.environ.get("COMPILE_MODEL", "gpt-6.1-sol")
+
+    import compile_codex
+    t0 = time.time()
+    ans = None
+    usage = {}
+    try:
+        # Always send inline images on mibot / sandbox!
+        prev_inline = os.environ.get("COMPASS_LLM_BROKER_INLINE")
+        os.environ["COMPASS_LLM_BROKER_INLINE"] = "1"
+        try:
+            stdout, stderr, rc, output = compile_codex.broker_call(
+                broker, prompt, images, schema_path, model, effort, timeout,
+                f"mc.verify.{len(calls)+1}"
+            )
+        finally:
+            if prev_inline is None:
+                os.environ.pop("COMPASS_LLM_BROKER_INLINE", None)
             else:
-                method = "poke"
-                confidence = "low" if len(info0["tools"]) > 1 else "medium"
-                reasons.append(f"straight tool geom={kind_ns}")
-    else:
-        method = "hook"
-        confidence = "low"
-        reasons.append(f"ambiguous grasp role={grasped_role}")
+                os.environ["COMPASS_LLM_BROKER_INLINE"] = prev_inline
+        if output:
+            ans = json.loads(output)
+        usage = {"wall_s": round(time.time() - t0, 1), "model": model, "effort": effort, "rc": rc}
+    except Exception as exc:  # noqa: BLE001
+        ans = {"error": repr(exc)}
+        usage = {"wall_s": round(time.time() - t0, 1), "model": model, "effort": effort}
 
-    cand_frames = [(0, "start")]
-    if t_grasp is not None:
-        cand_frames.extend([(max(0, t_grasp - 20), "pre-grasp"), (t_grasp, "grasp"), (min(n_vid - 1, t_grasp + 60), "action")])
-    cand_frames.append((min(n_vid - 1, int(0.6 * n_vid)), "mid"))
-    if t_rel is not None:
-        cand_frames.append((t_rel, "release"))
-    cand_frames.append((n_vid - 1, "end"))
-    key_frames = asr.pick_key_frames(n_vid, cand_frames, max_frames=6)
+    calls.append({"kind": "mc_verify", "wall_s": usage["wall_s"], "answer": ans, "usage": usage})
+    log(f"vlm mc_verify ({effort}, {usage['wall_s']}s): {json.dumps(ans)[:350]}")
 
-    return {
-        "method": method,
-        "confidence": confidence,
-        "grasp_xyz": grasp_xyz,
-        "t_grasp": t_grasp,
-        "t_release": t_rel,
-        "release_xyz": rel_xyz,
-        "max_dp": round(max_dp, 4),
-        "max_pitch": round(max_pitch, 3),
-        "post_max_z": round(post_max_z, 3),
-        "grasped_role": grasped_role,
-        "grasped_tool": grasped_tool,
-        "vid_scene": {k: v for k, v in info0.items() if k != "ramp"} | (
-            {"ramp": {k: v for k, v in ramp0.items() if k != "pts"}} if ramp0 else {"ramp": None}
-        ),
-        "key_frames": key_frames,
-        "reasons": reasons,
-    }
+    if isinstance(ans, dict) and "method" in ans and "error" not in ans:
+        va.vlm_used = True
+        va.vlm_result = ans
+        vlm_m = ans["method"]
+        vlm_cid = ans.get("tool_candidate_id")
+        valid_cids = {c.cid for c in candidates}
+        if vlm_cid not in valid_cids:
+            vlm_cid = None
+
+        # Cross-check VLM vs kinematics!
+        if vlm_m == va.method:
+            va.confidence = max(va.confidence, 0.98)
+            va.selected_candidate_id = vlm_cid
+            va.reasons.append(f"vlm_confirmed({vlm_m}, cid={vlm_cid})")
+        else:
+            # Disagreement! Trust high-confidence VLM when kinematics were uncertain OR when VLM specifically fixes
+            # hook/poke/scoop tool visual distinction!
+            va.reasons.append(f"vlm_disagree(kin={va.method}, vlm={vlm_m}, vlm_conf={ans.get('confidence')}, cid={vlm_cid})")
+            if ans.get("confidence") == "high" and (not va.margin_ok or {vlm_m, va.method} <= {"hook", "poke", "scoop"}):
+                va.method = vlm_m
+                va.selected_candidate_id = vlm_cid
+                va.confidence = 0.90
+            elif not va.margin_ok:
+                va.method = vlm_m
+                va.selected_candidate_id = vlm_cid
+                va.confidence = 0.80
+        # Even if method agreed, if VLM identified a specific tool candidate matching the method, trust VLM's handle ID!
+        if vlm_cid is not None and va.selected_candidate_id is None:
+            va.selected_candidate_id = vlm_cid
+    return va

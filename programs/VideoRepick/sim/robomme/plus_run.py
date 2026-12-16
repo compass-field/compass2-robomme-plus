@@ -65,7 +65,6 @@ class PlusContext:
     trace: object
     calls: list = field(default_factory=list)   # every model call of the episode
     max_calls: int = 6                          # per-episode model-call budget (compile + rebuild + look-and-answer)
-    video: list = field(default_factory=list)   # parsed conditioning-video frames (cleared after build_plus)
 
     @property
     def skill(self) -> Path | None:
@@ -159,8 +158,7 @@ def run_plus_episode(sim, out_dir, task: str, reset_kwargs=None, client=None, vi
         if video and vid:
             _save_video([v["rgb"] for v in vid], out / "conditioning.mp4", log)
         n_vid = len(vid)
-        if arm != "field":
-            del vid
+        del vid
         from tasks.safe_field import SafeField
         field_obj, why = None, None
         if arm == "field":
@@ -171,8 +169,7 @@ def run_plus_episode(sim, out_dir, task: str, reset_kwargs=None, client=None, vi
             ctx = PlusContext(task=task, spec=spec, out=out, dump=dump, instruction=ep.instruction, reset=p0, episode=ep,
                               step_limit=ep.step_limit, regions=json.loads((dump / "regions.json").read_text()),
                               video_len=n_vid, opts=o, log=log, trace=trace,
-                              max_calls=int(o.get("max_model_calls", 6)), video=vid)
-            del vid
+                              max_calls=int(o.get("max_model_calls", 6)))
             rec["model_calls"] = ctx.calls
             t = time.time()
             try:
@@ -181,7 +178,6 @@ def run_plus_episode(sim, out_dir, task: str, reset_kwargs=None, client=None, vi
                 why = f"build_plus failed: {exc!r}"
                 rec["build_error"] = traceback.format_exc()
                 log(f"{why}; the policy continues alone with the instruction\n{rec['build_error']}")
-            ctx.video = []
             rec["t_build_s"] = round(time.time() - t, 1)
         task_obj = SafeField(field_obj, ep.instruction, log, why=why) if arm == "field" else None
         rec["t_control_start"] = time.time()

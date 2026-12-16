@@ -1,28 +1,18 @@
-"""Compass2 fine skill for RoboMME-Plus BinFill.
-
-Handles both static tabletop scenes (with dynamic cube spawning and lighting/appearance changes)
-and moving conveyor-belt scenes (raised belt, moving cubes of unknown direction/speed, many
-distractor colors, relocated/recoloured bin and stop button).
-
-Field rules respected strictly:
-- Every cube grasp is performed by the frozen policy (the field only brings the OPEN gripper
-  to pre-grasp height over the target cube; it never closes the gripper to grasp).
-- After a verified policy grasp + lift, the field verifies the held cube's colour in the wrist
-  camera (discarding accidental wrong-colour grasps away from the bin), guides or transports
-  to the bin, and presses the stop button only once all required counts are delivered.
-- All forced motions use channel-potential stages via `field.correction_path`.
-"""
+"""COMPASS2-High RoboMME-Plus task field for BinFill (static table + dynamic spawning + moving conveyor belt)."""
 from __future__ import annotations
 
+import json
 import os
-import re
-from dataclasses import dataclass, field
-from typing import Dict, List, Optional, Tuple
+import time
+import urllib.request
+from pathlib import Path
+from typing import Optional
 
 import numpy as np
 
 from field import Bump, Stage, Workspace, correction_path
 from tasks import answer_sheet as asr
+from tasks import binfill_perception as bp
 from tasks import evidence_check as ec
 from tasks import plus_geo as pg
 from tasks import plus_retry as pr
@@ -34,1559 +24,1284 @@ SPEC = TaskSpec(
     build_plus="tasks.binfill_plus:build_plus",
     skill="binfill",
     injector="tools.binfill.inject:make",
-    opts={"max_model_calls": 6, "reserve_steps": 140},
+    opts={"max_model_calls": 6, "reserve_steps": 90},
 )
 
-# ---------------------------------------------------------------------------
-# Instruction parsing & colour utilities
-# ---------------------------------------------------------------------------
-NUM_WORDS = {
-    "a": 1, "an": 1, "one": 1, "two": 2, "three": 3, "four": 4, "five": 5,
-    "six": 6, "seven": 7, "eight": 8, "nine": 9, "ten": 10, "eleven": 11,
-    "twelve": 12, "thirteen": 13, "fourteen": 14, "fifteen": 15, "sixteen": 16,
-    "seventeen": 17, "eighteen": 18, "nineteen": 19, "twenty": 20,
-}
 
-COLOR_ALIASES = {
-    "red": "red", "crimson": "red", "scarlet": "red",
-    "orange": "orange", "amber": "orange", "brown": "orange",
-    "yellow": "yellow", "gold": "yellow",
-    "green": "green", "lime": "green",
-    "cyan": "cyan", "teal": "cyan", "aqua": "cyan", "turquoise": "cyan",
-    "blue": "blue", "navy": "blue",
-    "purple": "purple", "violet": "purple", "magenta": "purple", "pink": "purple",
-    "white": "white", "grey": "grey", "gray": "grey", "silver": "grey", "black": "black",
-}
-
-# Hue sectors (deg) -> canonical colour name; boundaries used for margin/uncertainty checks
-HUE_SECTORS = [
-    ("red", 0.0, 19.0),       # [-19, +19]
-    ("orange", 30.0, 11.0),   # [19, 41]
-    ("yellow", 57.0, 16.0),   # [41, 73]
-    ("green", 118.0, 42.0),   # [76, 160]
-    ("cyan", 183.0, 22.0),    # [161, 205]
-    ("blue", 238.0, 32.0),    # [206, 270]
-    ("purple", 305.0, 35.0),  # [270, 340]
-]
+def _quat_mul(q1: np.ndarray, q2: np.ndarray) -> np.ndarray:
+    """Hamilton product of two wxyz unit quaternions."""
+    w1, x1, y1, z1 = q1
+    w2, x2, y2, z2 = q2
+    return np.array([
+        w1 * w2 - x1 * x2 - y1 * y2 - z1 * z2,
+        w1 * x2 + x1 * w2 + y1 * z2 - z1 * y2,
+        w1 * y2 - x1 * z2 + y1 * w2 + z1 * x2,
+        w1 * z2 + x1 * y2 - y1 * x2 + z1 * w2,
+    ], dtype=float)
 
 
-def parse_instruction(instruction: str) -> Dict[str, int]:
-    """Parse required {colour: count} from a BinFill instruction."""
-    text = (instruction or "").lower()
-    num_pat = "|".join(sorted(NUM_WORDS.keys(), key=len, reverse=True) + [r"\d+"])
-    col_pat = "|".join(sorted(COLOR_ALIASES.keys(), key=len, reverse=True))
-    pat = re.compile(rf"\b({num_pat})\s+({col_pat})\s+(?:cube|cubes|block|blocks|object|objects)\b")
-    req: Dict[str, int] = {}
-    for m in pat.finditer(text):
-        n_tok, c_tok = m.group(1), m.group(2)
-        n = int(n_tok) if n_tok.isdigit() else NUM_WORDS.get(n_tok, 0)
-        c = COLOR_ALIASES.get(c_tok, c_tok)
-        if n > 0:
-            req[c] = req.get(c, 0) + n
-    return req
+def _quat_rot_z(yaw: float, q_home: np.ndarray) -> np.ndarray:
+    """Rotate top-down home quaternion around world Z by `yaw` radians."""
+    qz = np.array([np.cos(0.5 * yaw), 0.0, 0.0, np.sin(0.5 * yaw)], dtype=float)
+    q = _quat_mul(qz, np.asarray(q_home, dtype=float))
+    n = float(np.linalg.norm(q))
+    return q / n if n > 1e-9 else np.asarray(q_home, dtype=float).copy()
 
 
-def _hue_dist(h1: float, h2: float) -> float:
-    d = abs((h1 - h2) % 360.0)
-    return min(d, 360.0 - d)
+def _mod90_err_rad(a: float, b: float) -> float:
+    return abs(((float(a) - float(b) + 0.25 * np.pi) % (0.5 * np.pi)) - 0.25 * np.pi)
 
 
-def classify_hsv(h: float, s: float, v: float) -> Tuple[str, float]:
-    """Return (canonical colour name, margin in [0, 1])."""
-    if s < 0.25:
-        if v < 0.22:
-            return "black", float(np.clip((0.25 - s) / 0.25, 0.0, 1.0))
-        if v > 0.72:
-            return "white", float(np.clip((0.25 - s) / 0.25, 0.0, 1.0))
-        return "grey", float(np.clip((0.25 - s) / 0.25, 0.0, 1.0))
-    # Map hue into canonical sector
-    h = float(h) % 360.0
-    if h < 19.0 or h >= 341.0:
-        name, d_edge = "red", min(_hue_dist(h, 19.0), _hue_dist(h, 341.0))
-    elif h < 41.0:
-        name, d_edge = "orange", min(abs(h - 19.0), abs(41.0 - h))
-    elif h < 74.0:
-        name, d_edge = "yellow", min(abs(h - 41.0), abs(74.0 - h))
-    elif h < 160.0:
-        name, d_edge = "green", min(abs(h - 74.0), abs(160.0 - h))
-    elif h < 205.0:
-        name, d_edge = "cyan", min(abs(h - 160.0), abs(205.0 - h))
-    elif h < 270.0:
-        name, d_edge = "blue", min(abs(h - 205.0), abs(270.0 - h))
-    else:
-        name, d_edge = "purple", min(abs(h - 270.0), abs(341.0 - h))
-    s_margin = np.clip((s - 0.25) / 0.35, 0.0, 1.0)
-    h_margin = np.clip(d_edge / 12.0, 0.0, 1.0)
-    return name, float(min(s_margin, h_margin))
+def _vlm_enabled(ctx) -> bool:
+    variant = os.environ.get("COMPASS_VARIANT", "").strip().lower()
+    if variant in ("vlm_off", "no_vlm"):
+        return False
+    if ctx.opts.get("vlm_off"):
+        return False
+    return bool(os.environ.get("COMPASS_LLM_BROKER"))
 
 
-def rgb_to_hsv_np(rgb: np.ndarray):
-    arr = rgb.astype(np.float32) / 255.0
-    r, g, b = arr[..., 0], arr[..., 1], arr[..., 2]
-    mx = np.maximum(np.maximum(r, g), b)
-    mn = np.minimum(np.minimum(r, g), b)
-    df = mx - mn
-    h = np.zeros_like(mx)
-    m = df > 1e-5
-    mr = m & (mx == r)
-    mg = m & (mx == g) & ~mr
-    mb = m & (mx == b) & ~mr & ~mg
-    h[mr] = (60.0 * ((g[mr] - b[mr]) / df[mr])) % 360.0
-    h[mg] = (60.0 * ((b[mg] - r[mg]) / df[mg]) + 120.0) % 360.0
-    h[mb] = (60.0 * ((r[mb] - g[mb]) / df[mb]) + 240.0) % 360.0
-    s = np.where(mx > 1e-5, df / np.maximum(mx, 1e-5), 0.0)
-    return h, s, mx
-
-
-def classify_obj_colour(ob) -> Tuple[str, float]:
-    c = ob.colour or {}
-    return classify_hsv(float(c.get("h", 0.0)), float(c.get("s", 0.0)), float(c.get("v", 0.0)))
-
-
-def classify_held_wrist(o, wb_gain: Optional[np.ndarray] = None) -> Tuple[Optional[str], float, int]:
-    """Read the colour of the cube held between the fingers in the wrist camera.
-
-    Returns (colour_name_or_None, confidence_0_to_1, pixel_count).
-    """
-    if o.wrist is None:
-        return None, 0.0, 0
-    rgb = np.asarray(o.wrist, dtype=np.float32)
-    if wb_gain is not None:
-        rgb = np.clip(rgb * wb_gain[None, None, :], 0.0, 255.0)
-    roi_rgb = rgb[150:256, 60:196]
-    h, s, v = rgb_to_hsv_np(roi_rgb)
-    if o.wrist_depth is not None:
-        wd = np.asarray(o.wrist_depth)
-        if wd.ndim == 3:
-            wd = wd[..., 0]
-        roi_dep = wd[150:256, 60:196]
-        # Held cube between fingers is ~70-130mm from wrist camera; 140mm excludes table once lifted
-        close = (roi_dep > 20) & (roi_dep < 140)
-    else:
-        close = np.ones(roi_rgb.shape[:2], dtype=bool)
-        close[:25, :] = False
-        close[:, :16] = False
-        close[:, -16:] = False
-    sat_mask = close & (s > 0.45) & (v > 0.12)
-    n_sat = int(sat_mask.sum())
-    if n_sat >= 150:
-        ang = np.deg2rad(h[sat_mask])
-        mh = float((np.rad2deg(np.arctan2(np.sin(ang).mean(), np.cos(ang).mean())) + 360.0) % 360.0)
-        ms = float(np.median(s[sat_mask]))
-        mv = float(np.median(v[sat_mask]))
-        cname, margin = classify_hsv(mh, ms, mv)
-        # Concentration of hue angles (R in [0, 1]) guards against mixed pixels
-        r_conc = float(np.hypot(np.sin(ang).mean(), np.cos(ang).mean()))
-        conf = float(min(margin, np.clip((r_conc - 0.6) / 0.35, 0.0, 1.0), np.clip(n_sat / 1200.0, 0.0, 1.0)))
-        return cname, conf, n_sat
-    # Check for achromatic (white/black/grey) held cube if close pixels exist
-    n_close = int(close.sum())
-    if o.wrist_depth is not None and n_close >= 400:
-        mv = float(np.median(v[close]))
-        ms = float(np.median(s[close]))
-        if ms < 0.20:
-            cname, margin = classify_hsv(0.0, ms, mv)
-            return cname, float(0.5 * margin), n_close
-    return None, 0.0, n_sat
-
-
-# ---------------------------------------------------------------------------
-# Geometry-first fixture (belt / bin / button) detection
-# ---------------------------------------------------------------------------
-def _bbox_world_z(fr: pg.Frame, bbox) -> Tuple[np.ndarray, np.ndarray]:
-    """Return (world_xyz (H,W,3), valid_mask (H,W)) for pixels inside `bbox`."""
-    u0, v0, u1, v1 = bbox
-    H, W = fr.depth.shape[:2]
-    u0, v0 = max(0, int(u0)), max(0, int(v0))
-    u1, v1 = min(W - 1, int(u1)), min(H - 1, int(v1))
-    d = fr.depth[v0:v1 + 1, u0:u1 + 1]
-    if d.ndim == 3:
-        d = d[..., 0]
-    z_cam = d.astype(np.float64) * 0.001
-    valid = (z_cam > 0.05) & (z_cam < 3.0)
-    K = fr.K if fr.K is not None else np.array([[128.0, 0.0, 128.0], [0.0, 128.0, 128.0], [0.0, 0.0, 1.0]])
-    uu, vv = np.meshgrid(np.arange(u0, u1 + 1, dtype=np.float64), np.arange(v0, v1 + 1, dtype=np.float64))
-    xc = (uu - K[0, 2]) * z_cam / K[0, 0]
-    yc = (vv - K[1, 2]) * z_cam / K[1, 1]
-    pc = np.stack([xc, yc, z_cam], axis=-1)
-    R = fr.extrinsic[:3, :3]
-    t = fr.extrinsic[:3, 3]
-    pw = np.einsum("ij,...j->...i", R.T, pc - t)
-    return pw, valid
-
-
-def _fixture_features(fr: pg.Frame, ob) -> dict:
-    """Measure lighting-invariant interior cavity (depth dip + relative darkness) of a fixture."""
-    u0, v0, u1, v1 = ob.bbox
-    H, W = fr.rgb.shape[:2]
-    u0, v0 = max(0, int(u0)), max(0, int(v0))
-    u1, v1 = min(W - 1, int(u1)), min(H - 1, int(v1))
-    crop = fr.rgb[v0:v1 + 1, u0:u1 + 1].astype(np.float32)
-    ch, cw = crop.shape[:2]
-    if ch < 4 or cw < 4:
-        return {"depth_dip": 0.0, "rel_dark": 0.0, "abs_dark": 0.0, "size": max(ob.length, ob.width)}
-    iy0, iy1 = max(1, ch // 4), min(ch - 1, max(ch // 4 + 1, (3 * ch) // 4))
-    ix0, ix1 = max(1, cw // 4), min(cw - 1, max(cw // 4 + 1, (3 * cw) // 4))
-    inner_rgb = crop[iy0:iy1, ix0:ix1]
-    outer_mask = np.ones((ch, cw), dtype=bool)
-    outer_mask[iy0:iy1, ix0:ix1] = False
-    outer_rgb = crop[outer_mask]
-    inner_v = inner_rgb.max(axis=-1)
-    outer_v = outer_rgb.max(axis=-1) if outer_rgb.size else inner_v
-    rim_med = float(np.percentile(outer_v, 75)) if outer_v.size else 100.0
-    rel_dark = float(np.mean(inner_v < max(18.0, 0.42 * rim_med))) if inner_v.size else 0.0
-    abs_dark = float(np.mean(inner_v < 48.0)) if inner_v.size else 0.0
-
-    # Depth cavity: hollow bin has low interior z compared to raised rim
-    pw, valid = _bbox_world_z(fr, (u0, v0, u1, v1))
-    wz = pw[..., 2]
-    inner_z = wz[iy0:iy1, ix0:ix1][valid[iy0:iy1, ix0:ix1]]
-    outer_z = wz[outer_mask & valid]
-    if inner_z.size >= 4 and outer_z.size >= 4:
-        rim_z = float(np.percentile(outer_z, 88))
-        core_z = float(np.percentile(inner_z, 25))
-        depth_dip = max(0.0, rim_z - core_z)
-    else:
-        depth_dip = 0.0
-    return {
-        "depth_dip": depth_dip,
-        "rel_dark": rel_dark,
-        "abs_dark": abs_dark,
-        "size": float(max(ob.length, ob.width)),
+def _broker_json_call(prompt: str, schema: dict, images_png: list[tuple[str, bytes]], log,
+                      model: Optional[str] = None, effort: str = "high", timeout: int = 110,
+                      req_id: str = "binfill") -> tuple[bool, dict, str]:
+    """Direct high-effort JSON-schema call to COMPASS_LLM_BROKER with inline PNG images."""
+    broker = os.environ.get("COMPASS_LLM_BROKER")
+    if not broker:
+        return False, {}, "no broker"
+    model = model or os.environ.get("COMPILE_MODEL", "gpt-6.1-sol")
+    import base64
+    payload = {
+        "id": f"{req_id}_{int(time.time() * 1000) % 1000000}",
+        "prompt": prompt,
+        "schema": schema,
+        "model": model,
+        "effort": effort,
+        "timeout": timeout,
+        "images_inline": [{"name": n, "b64": base64.b64encode(b).decode("ascii")} for n, b in images_png],
     }
-
-
-def _belt_bounds_from_frame(fr: pg.Frame, belt_ob) -> Tuple[float, float, float, float]:
-    pw, valid = _bbox_world_z(fr, belt_ob.bbox)
-    mask = valid & (pw[..., 2] > max(0.006, belt_ob.top - 0.012)) & (pw[..., 2] < belt_ob.top + 0.065)
-    if int(mask.sum()) >= 30:
-        pts = pw[mask]
-        return (
-            float(np.percentile(pts[:, 0], 1)),
-            float(np.percentile(pts[:, 0], 99)),
-            float(np.percentile(pts[:, 1], 1)),
-            float(np.percentile(pts[:, 1], 99)),
-        )
-    cx, cy = float(belt_ob.xy[0]), float(belt_ob.xy[1])
-    hx = 0.5 * min(belt_ob.length, belt_ob.width)
-    hy = 0.5 * max(belt_ob.length, belt_ob.width)
-    return (cx - hx, cx + hx, cy - hy, cy + hy)
-
-
-def detect_fixtures(fr: pg.Frame, sheet: Optional[asr.AnswerSheet] = None,
-                    log=None) -> dict:
-    """Detect conveyor belt (if any), bin, and stop button from a front frame.
-
-    Uses geometry-first scoring + evidence self-checks, calling `sheet.ask` only when
-    bin/button identification is ambiguous or incomplete.
-    """
-    sc = pg.detect(fr, white_balance=True)
-    # 1. Conveyor belt: large flat raised surface
-    belts = [o for o in sc.objects if o.kind == "large" and o.area >= 0.04 and 0.006 <= o.top <= 0.055]
-    belt = max(belts, key=lambda o: o.area) if belts else None
-    belt_info = None
-    if belt is not None:
-        bounds = _belt_bounds_from_frame(fr, belt)
-        belt_info = {
-            "xy": np.asarray(belt.xy, dtype=float),
-            "top": float(belt.top),
-            "bounds": bounds,  # (x_min, x_max, y_min, y_max)
-            "area": float(belt.area),
-        }
-
-    # 2. Candidate fixtures (exclude belt; larger than a single cube)
-    non_belt = [o for o in sc.objects if belt is None or o.id != belt.id]
-    cands = [
-        o for o in non_belt
-        if (o.area >= 0.0028 or max(o.length, o.width) >= 0.075) and 0.015 <= o.top <= 0.095
-    ]
-    low_sat = [o for o in cands if float((o.colour or {}).get("s", 0.0)) < 0.55]
-    if len(low_sat) >= 2:
-        cands = low_sat
-    if len(cands) < 2:
-        # Relax threshold if one fixture was partly occluded or unusually small
-        cands = [o for o in non_belt if o.area >= 0.0018 and 0.012 <= o.top <= 0.10]
-
-    bin_scores: Dict[int, float] = {}
-    btn_scores: Dict[int, float] = {}
-    feats: Dict[int, dict] = {}
-    for ob in cands:
-        ft = _fixture_features(fr, ob)
-        feats[ob.id] = ft
-        sat = float((ob.colour or {}).get("s", 0.0))
-        dip = ft["depth_dip"]
-        dark = max(ft["rel_dark"], ft["abs_dark"])
-        sz = ft["size"]
-        # Bin: hollow interior (depth dip + dark interior), larger footprint (~0.12-0.15m), low sat
-        b_sc = (
-            3.2 * float(np.clip(dip / 0.022, 0.0, 1.4))
-            + 2.4 * float(np.clip(dark / 0.35, 0.0, 1.2))
-            + 1.0 * float(np.clip((sz - 0.095) / 0.045, 0.0, 1.0))
-            - 1.8 * max(0.0, sat - 0.42)
-        )
-        # Button: solid center (low depth dip, no dark hole), ~0.08-0.11m, top ~0.025-0.042m, low sat
-        p_sc = (
-            2.2 * (1.0 - float(np.clip(dip / 0.015, 0.0, 1.0)))
-            + 1.8 * (1.0 - float(np.clip(dark * 3.5, 0.0, 1.0)))
-            + 1.0 * (1.0 - float(np.clip(abs(sz - 0.098) / 0.055, 0.0, 1.0)))
-            + 0.6 * (1.0 if 0.022 <= ob.top <= 0.045 else 0.0)
-            - 2.0 * max(0.0, sat - 0.38)
-        )
-        bin_scores[ob.id] = b_sc
-        btn_scores[ob.id] = p_sc
-
-    ok_count, r_cnt = ec.count_plausible(len(cands), lo=2, hi=12, what="fixtures")
-    ok_bin, r_bin = ec.unambiguous(bin_scores, margin=0.25, what="bin") if bin_scores else (False, ["no bin candidates"])
-    bin_ob = max(cands, key=lambda o: bin_scores[o.id]) if cands else None
-    rem = [o for o in cands if bin_ob is None or o.id != bin_ob.id]
-    btn_scores_rem = {o.id: btn_scores[o.id] for o in rem}
-    ok_btn, r_btn = ec.unambiguous(btn_scores_rem, margin=0.18, what="button") if btn_scores_rem else (False, ["no button candidates"])
-    btn_ob = max(rem, key=lambda o: btn_scores[o.id]) if rem else None
-
-    # Cross-check: bin must actually look hollow/larger and distinct from button
-    reasons = list(r_cnt) + list(r_bin) + list(r_btn)
-    if bin_ob is not None and btn_ob is not None:
-        if bin_ob.id == btn_ob.id:
-            reasons.append("bin and button collided")
-        if bin_scores[bin_ob.id] < 1.2:
-            reasons.append(f"low bin score {bin_scores[bin_ob.id]:.2f}")
-        if btn_scores[btn_ob.id] < 1.5:
-            reasons.append(f"low button score {btn_scores[btn_ob.id]:.2f}")
-    else:
-        reasons.append("missing bin or button")
-
-    uncertain = len(reasons) > 0
-    model_used = False
-    if uncertain and sheet is not None and non_belt:
+    req = urllib.request.Request(
+        broker.rstrip("/") + "/call",
+        data=json.dumps(payload).encode("utf-8"),
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+    t0 = time.time()
+    try:
+        with urllib.request.urlopen(req, timeout=timeout + 40) as resp:
+            raw = json.loads(resp.read().decode("utf-8"))
+        outp = raw.get("output")
+        if outp is None:
+            return False, {}, f"no output: {str(raw)[:160]}"
+        ans = json.loads(outp) if isinstance(outp, str) else outp
+        if not isinstance(ans, dict):
+            return False, {}, f"non-dict answer: {str(raw)[:120]}"
         if log:
-            log(f"fixtures uncertain ({'; '.join(reasons)}); querying answer_sheet")
-        hint_bin = str(bin_ob.id) if bin_ob is not None else ""
-        hint_btn = str(btn_ob.id) if btn_ob is not None else ""
-        ans_bin = sheet.ask(
-            "Which numbered object is the open bin (box/board with a dark square hole) to drop cubes into?",
-            candidates=non_belt, current=fr.rgb, keys=[], hint=f"geo_bin={hint_bin}", n_answers=1,
-        )
-        if ans_bin.ok:
-            model_used = True
-            by_id = {o.id: o for o in non_belt}
-            bin_ob = by_id.get(ans_bin.ids[0], bin_ob)
-        ans_btn = sheet.ask(
-            "Which numbered object is the stop button (flat square base with a round press cap in its center)?",
-            candidates=non_belt, current=fr.rgb, keys=[], hint=f"geo_button={hint_btn}", n_answers=1,
-        )
-        if ans_btn.ok:
-            model_used = True
-            by_id = {o.id: o for o in non_belt}
-            cand_btn = by_id.get(ans_btn.ids[0])
-            if cand_btn is not None and (bin_ob is None or cand_btn.id != bin_ob.id):
-                btn_ob = cand_btn
-        if ans_bin.ok and ans_btn.ok and bin_ob is not None and btn_ob is not None and bin_ob.id != btn_ob.id:
-            uncertain = False
-
-    # Safe fallbacks so build_plus never crashes
-    bin_xy = np.asarray(bin_ob.xy, dtype=float) if bin_ob is not None else np.array([0.05, 0.0])
-    bin_top = float(bin_ob.top) if bin_ob is not None else 0.050
-    btn_xy = np.asarray(btn_ob.xy, dtype=float) if btn_ob is not None else np.array([-0.20, 0.0])
-    btn_top = float(btn_ob.top) if btn_ob is not None else 0.033
-    return {
-        "belt": belt_info,
-        "bin_xy": bin_xy,
-        "bin_top": bin_top,
-        "button_xy": btn_xy,
-        "button_top": btn_top,
-        "uncertain": uncertain,
-        "reasons": reasons,
-        "model_used": model_used,
-        "scene": sc,
-        "bin_score": bin_scores.get(bin_ob.id, 0.0) if bin_ob is not None else 0.0,
-        "btn_score": btn_scores.get(btn_ob.id, 0.0) if btn_ob is not None else 0.0,
-    }
+            log(f"vlm direct call ok ({time.time() - t0:.1f}s, effort={effort}): {ans}")
+        return True, ans, ""
+    except Exception as exc:  # noqa: BLE001
+        if log:
+            log(f"vlm direct call failed ({time.time() - t0:.1f}s): {exc!r}")
+        return False, {}, repr(exc)
 
 
-# ---------------------------------------------------------------------------
-# Cube detector & multi-cube velocity tracker (static + conveyor)
-# ---------------------------------------------------------------------------
-@dataclass
-class CubeDet:
-    det_id: int
-    xy: np.ndarray
-    top: float
-    area: float
-    colour: str
-    colour_margin: float
-    raw_ob: object
+def _rgb_to_png_bytes(rgb: np.ndarray, scale: int = 2) -> bytes:
+    import io
+    from PIL import Image
+    im = Image.fromarray(np.asarray(rgb, dtype=np.uint8)[..., :3])
+    if scale != 1:
+        im = im.resize((im.width * scale, im.height * scale))
+    buf = io.BytesIO()
+    im.save(buf, "PNG")
+    return buf.getvalue()
 
 
-@dataclass
-class CubeTrack:
-    tid: int
-    xy: np.ndarray
-    top: float
-    colour: str
-    colour_votes: Dict[str, float] = field(default_factory=dict)
-    margin: float = 1.0
-    first_step: int = 0
-    last_step: int = 0
-    unseen: int = 0
-    hits: int = 1
-
-    def predict(self, step: int, v_belt: np.ndarray) -> np.ndarray:
-        dt = max(0, step - self.last_step)
-        return self.xy + v_belt * dt
-
-
-class CubeTracker:
-    """Tracks cubes on tabletop or moving conveyor belt and estimates belt velocity online."""
-
-    def __init__(self, belt: Optional[dict], bin_xy: np.ndarray, button_xy: np.ndarray):
-        self.belt = belt
-        self.bin_xy = np.asarray(bin_xy, dtype=float)
-        self.button_xy = np.asarray(button_xy, dtype=float)
-        self.tracks: Dict[int, CubeTrack] = {}
-        self._next_tid = 1
-        self._vel_samples: List[np.ndarray] = []
-        self.v_belt = np.zeros(2, dtype=float)
-        self.last_scan_step = -1
-        self.last_dets: List[CubeDet] = []
-        self.last_scene = None
-        self.merges = 0
-
-    @property
-    def base_z(self) -> float:
-        return float(self.belt["top"]) if self.belt is not None else 0.0
-
-    @property
-    def speed(self) -> float:
-        return float(np.linalg.norm(self.v_belt))
-
-    @property
-    def is_moving(self) -> bool:
-        return self.speed >= 0.00045
-
-    def detect_cubes(self, o) -> List[CubeDet]:
-        fr = pg.frame_from_obs(o, "front")
-        h_min = self.base_z + 0.012 if self.belt is not None else 0.006
-        drop_xy = [(self.bin_xy.tolist(), 0.072), (self.button_xy.tolist(), 0.058)]
-        sc = pg.detect(fr, h_min=h_min, drop_xy=drop_xy, expected_area=0.0020, white_balance=True)
-        self.last_scene = sc
-        cubes: List[CubeDet] = []
-        bx0, bx1, by0, by1 = self.belt["bounds"] if self.belt is not None else (-0.42, 0.38, -0.42, 0.42)
-        for ob in sc.objects:
-            if ob.kind == "large":
-                continue
-            if not (0.0004 <= ob.area <= 0.0055):
-                continue
-            if not (self.base_z + 0.018 <= ob.top <= self.base_z + 0.070):
-                continue
-            if max(ob.length, ob.width) > 0.090:
-                continue
-            xy = np.asarray(ob.xy, dtype=float)
-            if self.belt is not None:
-                if not (bx0 - 0.04 <= xy[0] <= bx1 + 0.04 and by0 - 0.04 <= xy[1] <= by1 + 0.04):
-                    continue
-            # Extra distance guard from bin and button centers
-            if np.linalg.norm(xy - self.bin_xy) < 0.068 or np.linalg.norm(xy - self.button_xy) < 0.055:
-                continue
-            cname, margin = classify_obj_colour(ob)
-            cubes.append(CubeDet(ob.id, xy, float(ob.top), float(ob.area), cname, margin, ob))
-        self.last_dets = cubes
-        return cubes
-
-    def update(self, o, step: int, protected_tid: Optional[int] = None) -> List[CubeDet]:
-        dets = self.detect_cubes(o)
-        dt = (step - self.last_scan_step) if self.last_scan_step >= 0 else 0
-        self.last_scan_step = step
-
-        # Predict existing tracks
-        preds = {tid: tr.predict(step, self.v_belt) for tid, tr in self.tracks.items()}
-        used_dets = set()
-        used_tids = set()
-
-        # Global greedy nearest matching (small N <= 20)
-        pairs = []
-        gate = 0.045 + 0.0045 * min(dt, 20)
-        for tid, pxy in preds.items():
-            tr = self.tracks[tid]
-            for di, det in enumerate(dets):
-                d = float(np.linalg.norm(det.xy - pxy))
-                if d > gate + 0.003 * min(tr.unseen, 15):
-                    continue
-                if det.colour != tr.colour and det.colour_margin >= 0.35 and tr.margin >= 0.35:
-                    continue  # never let a picked/gone track ghost-match a different-colour cube!
-                col_pen = 0.0 if det.colour == tr.colour else 0.028
-                pairs.append((d + col_pen, d, tid, di))
-        pairs.sort(key=lambda x: x[0])
-
-        matched_disp = []
-        for _cost, d, tid, di in pairs:
-            if tid in used_tids or di in used_dets:
-                if di in used_dets and d < 0.03:
-                    self.merges += 1
-                continue
-            used_tids.add(tid)
-            used_dets.add(di)
-            tr = self.tracks[tid]
-            det = dets[di]
-            step_gap = step - tr.last_step
-            if 1 <= step_gap <= 20 and tr.unseen == 0:
-                v_obs = (det.xy - tr.xy) / float(step_gap)
-                if np.linalg.norm(v_obs) < 0.015:  # < 0.30 m/s physical sanity bound
-                    matched_disp.append(v_obs)
-            tr.xy = det.xy.copy()
-            tr.top = 0.7 * tr.top + 0.3 * det.top
-            tr.last_step = step
-            tr.unseen = 0
-            tr.hits += 1
-            tr.colour_votes[det.colour] = tr.colour_votes.get(det.colour, 0.0) + max(0.2, det.colour_margin)
-            tr.colour = max(tr.colour_votes.items(), key=lambda kv: kv[1])[0]
-            tr.margin = max(tr.margin * 0.5, det.colour_margin)
-
-        # Update global belt velocity estimate from all matched cubes
-        if matched_disp:
-            self._vel_samples.extend(matched_disp)
-            if len(self._vel_samples) > 120:
-                self._vel_samples = self._vel_samples[-120:]
-            if len(self._vel_samples) >= 4:
-                arr_v = np.asarray(self._vel_samples[-60:], dtype=float)
-                self.v_belt = np.median(arr_v, axis=0)
-
-        # Age unmatched tracks & drop stale / exited tracks
-        drop_tids = []
-        bx0, bx1, by0, by1 = self.belt["bounds"] if self.belt is not None else (-0.45, 0.45, -0.45, 0.45)
-        for tid, tr in self.tracks.items():
-            if tid in used_tids:
-                continue
-            tr.unseen += max(1, dt)
-            pxy = tr.predict(step, self.v_belt)
-            out_belt = self.belt is not None and not (bx0 - 0.03 <= pxy[0] <= bx1 + 0.03 and by0 - 0.03 <= pxy[1] <= by1 + 0.03)
-            occluded_by_arm = (np.linalg.norm(o.p[:2] - pxy) < 0.13) and (
-                (not self.is_moving) or (tid == protected_tid and o.p[2] < self.base_z + 0.14)
-                or (o.p[2] < self.base_z + 0.11 and tr.unseen <= 24)
-            )
-            if out_belt or (not occluded_by_arm and tr.unseen > (18 if self.is_moving else 45)):
-                drop_tids.append(tid)
-        for tid in drop_tids:
-            self.tracks.pop(tid, None)
-
-        # Birth new tracks
-        for di, det in enumerate(dets):
-            if di in used_dets:
-                continue
-            tid = self._next_tid
-            self._next_tid += 1
-            self.tracks[tid] = CubeTrack(
-                tid=tid, xy=det.xy.copy(), top=det.top, colour=det.colour,
-                colour_votes={det.colour: max(0.2, det.colour_margin)},
-                margin=det.colour_margin, first_step=step, last_step=step, unseen=0, hits=1,
-            )
-        return dets
-
-    def belt_exit_steps(self, xy: np.ndarray) -> float:
-        """Estimated steps until a moving cube at `xy` exits the reachable belt region."""
-        if not self.is_moving or self.belt is None:
-            return 9999.0
-        spd = self.speed
-        u = self.v_belt / spd
-        bx0, bx1, by0, by1 = self.belt["bounds"]
-        # Reachable window inside belt (leave 3.5 cm margin at exit edge)
-        rx0, rx1 = max(bx0 + 0.02, -0.35), min(bx1 - 0.02, 0.25)
-        ry0, ry1 = max(by0 + 0.03, -0.30), min(by1 - 0.03, 0.28)
-        ts = []
-        if abs(u[0]) > 1e-4:
-            edge_x = rx1 if u[0] > 0 else rx0
-            ts.append((edge_x - xy[0]) / self.v_belt[0])
-        if abs(u[1]) > 1e-4:
-            edge_y = ry1 if u[1] > 0 else ry0
-            ts.append((edge_y - xy[1]) / self.v_belt[1])
-        return float(min(ts)) if ts else 9999.0
-
-    def active_tracks(self, step: int, max_unseen: int = 8) -> List[CubeTrack]:
-        return [tr for tr in self.tracks.values() if tr.unseen <= max_unseen]
-
-    def summary(self) -> dict:
-        return {
-            "started": self.last_scan_step >= 0,
-            "merges": self.merges,
-            "lost": [],
-            "tracks": {tid: {"unseen": tr.unseen, "hits": tr.hits} for tid, tr in self.tracks.items()},
-        }
-
-
-# ---------------------------------------------------------------------------
-# Premises (checked cheaply every step; no model call while nothing breaks)
-# ---------------------------------------------------------------------------
-class TargetCubeValidPremise(Premise):
-    name = "target_cube_valid"
+class FixtureLocatedPremise(Premise):
+    """Premise that bin and button coordinates are known and separated."""
+    name = "fixtures_located"
     cost = 0
-    stale_after = 18
-
-    def __init__(self, field_obj):
-        self.f = field_obj
-
-    def check(self, obs, step: int) -> Check:
-        if self.f.mode != "pick" or self.f.target_tid is None:
-            return Check(OK)
-        # Never break target premise while the gripper is actively low, closing, or holding a cube!
-        if obs.cmd_gripper < 0 or obs.finger < 0.034 or obs.p[2] < self.f.target_top + 0.030:
-            return Check(OK)
-        tr = self.f.tracker.tracks.get(self.f.target_tid)
-        if tr is None:
-            return Check(BROKEN, "target track disappeared")
-        pxy = tr.predict(step, self.f.tracker.v_belt)
-        # If robot arm is close over target, occlusion by our own gripper is expected
-        if np.linalg.norm(obs.p[:2] - pxy) < 0.095 and obs.p[2] < 0.18:
-            if (not self.f.tracker.is_moving) or obs.p[2] < self.f.target_top + 0.025:
-                return Check(OK)
-            return Check(OK) if tr.unseen <= 12 else Check(UNKNOWN, "occluded by gripper")
-        if tr.unseen > 12:
-            return Check(BROKEN, f"target unseen for {tr.unseen} steps")
-        if self.f.tracker.is_moving:
-            t_exit = self.f.tracker.belt_exit_steps(pxy)
-            if t_exit < 14:
-                return Check(BROKEN, f"target exiting belt (t_exit={t_exit:.1f})")
-        return Check(OK)
-
-    def resolve(self, window) -> Optional[Resolution]:
-        return Resolution(True, "reselect_target", "evidence:reselect_best_cube")
-
-    def best_guess(self, window) -> Optional[Resolution]:
-        return Resolution(True, "reselect_target", "best_guess:reselect")
-
-
-class FixturesValidPremise(Premise):
-    name = "fixtures_valid"
-    cost = 1
     stale_after = None
 
-    def __init__(self, field_obj):
-        self.f = field_obj
-        self._last_check_step = -100
+    def __init__(self, field_ref):
+        self.f = field_ref
 
-    def _fixture_present(self, fr: pg.Frame, xy: np.ndarray, min_z: float = 0.018) -> Optional[bool]:
-        # Project a small 3D patch around xy into image and check front depth world height
-        R, t = fr.extrinsic[:3, :3], fr.extrinsic[:3, 3]
-        K = fr.K if fr.K is not None else np.array([[128.0, 0.0, 128.0], [0.0, 128.0, 128.0], [0.0, 0.0, 1.0]])
-        pc = R @ np.array([xy[0], xy[1], min_z]) + t
-        if pc[2] <= 0.05:
-            return None
-        u = int(round(K[0, 0] * pc[0] / pc[2] + K[0, 2]))
-        v = int(round(K[1, 1] * pc[1] / pc[2] + K[1, 2]))
-        H, W = fr.depth.shape[:2]
-        if not (8 <= u < W - 8 and 8 <= v < H - 8):
-            return None
-        pw, valid = _bbox_world_z(fr, (u - 8, v - 8, u + 8, v + 8))
-        if int(valid.sum()) < 20:
-            return None
-        wz = pw[..., 2][valid]
-        # If robot arm is above this patch (z > 0.10), occluded -> UNKNOWN
-        if float(np.percentile(wz, 90)) > 0.10:
-            return None
-        return float(np.percentile(wz, 92)) >= min_z
-
-    def check(self, obs, step: int) -> Check:
-        if step - self._last_check_step < 25 or obs.p[2] < 0.13:
-            return Check(OK)
-        self._last_check_step = step
-        fr = pg.frame_from_obs(obs, "front")
-        for label, xy in (("bin", self.f.bin_xy), ("button", self.f.button_xy)):
-            if np.linalg.norm(obs.p[:2] - xy) < 0.10:
-                continue
-            pres = self._fixture_present(fr, xy, min_z=0.018)
-            if pres is False:
-                return Check(BROKEN, f"{label} missing at {np.round(xy, 3).tolist()}")
+    def check(self, o, step):
+        if self.f.bin_xy is None or self.f.button_xy is None:
+            return Check(BROKEN, "bin or button missing")
+        if float(np.linalg.norm(self.f.bin_xy - self.f.button_xy)) < 0.075:
+            return Check(BROKEN, "bin and button overlap")
         return Check(OK)
 
-    def resolve(self, window) -> Optional[Resolution]:
-        o = window.frames[-1][1] if window.frames else self.f.ctx.episode.obs
-        fx = detect_fixtures(pg.frame_from_obs(o, "front"), sheet=None, log=self.f.log)
-        slim = {k: (v.tolist() if isinstance(v, np.ndarray) else v) for k, v in fx.items() if k != "scene"}
-        if not fx["uncertain"]:
-            return Resolution(True, slim, "evidence:redetect_fixtures")
+    def resolve(self, window):
+        if not window:
+            return None
+        _, o = window[-1]
+        fr = pg.frame_from_obs(o, "front")
+        lay = bp.fit_scene_layout(fr)
+        if lay.bin_info is not None and lay.button_info is not None:
+            if float(np.linalg.norm(lay.bin_info.xy - lay.button_info.xy)) >= 0.075:
+                return Resolution(True, {"bin": lay.bin_info.xy.tolist(), "button": lay.button_info.xy.tolist()}, "relocalized")
         return None
 
-    def best_guess(self, window) -> Optional[Resolution]:
-        o = window.frames[-1][1] if window.frames else self.f.ctx.episode.obs
-        fx = detect_fixtures(pg.frame_from_obs(o, "front"), sheet=None, log=self.f.log)
-        slim = {k: (v.tolist() if isinstance(v, np.ndarray) else v) for k, v in fx.items() if k != "scene"}
-        return Resolution(True, slim, "best_guess:redetect_fixtures", uncertain=True)
+    def best_guess(self, window):
+        return Resolution(True, {"bin": (self.f.bin_xy if self.f.bin_xy is not None else np.array([0.0, -0.15])).tolist(),
+                                 "button": (self.f.button_xy if self.f.button_xy is not None else np.array([-0.22, 0.0])).tolist()},
+                          "best_guess:keep")
 
 
-# ---------------------------------------------------------------------------
-# BinFill Potential Field & Stage Machine
-# ---------------------------------------------------------------------------
+class TargetTrackPremise(Premise):
+    """Premise that the selected target cube is still tracked and reachable before exiting."""
+    name = "target_reachable"
+    cost = 0
+    stale_after = None
+
+    def __init__(self, field_ref):
+        self.f = field_ref
+
+    def check(self, o, step):
+        if self.f.state not in ("APPROACH", "GRASP"):
+            return Check(OK)
+        tr = self.f.get_active_track()
+        if tr is None:
+            return Check(BROKEN, "target track lost")
+        if tr.missed > 10:
+            return Check(BROKEN, f"target missed {tr.missed} frames")
+        if self.f.is_moving_scene and self.f.track_exit_steps(tr, step) < 10:
+            return Check(BROKEN, "target exiting belt")
+        return Check(OK)
+
+    def resolve(self, window):
+        return Resolution(True, "reselect", "mechanical_reselect")
+
+    def best_guess(self, window):
+        return Resolution(True, "reselect", "best_guess:reselect")
+
+
 class BinFillField:
-    def __init__(self, ctx, req: Dict[str, int], fixtures: dict, sheet: asr.AnswerSheet,
-                 variant: str = "plus"):
+    """Task field for RoboMME-Plus BinFill (static table, dynamic spawns, moving conveyor belt)."""
+
+    def __init__(self, ctx, target_counts: dict[str, int], preferred_order: list[str],
+                 layout: bp.SceneLayout, sheet: asr.AnswerSheet, init_dets: list[bp.CubeDet]):
         self.ctx = ctx
         self.log = ctx.log
-        self.req = dict(req)
-        self.delivered: Dict[str, int] = {c: 0 for c in self.req}
-        self.variant = variant
+        self.instruction = ctx.instruction
+        self.step_limit = int(ctx.step_limit or 1300)
+        self.reserve = int(ctx.opts.get("reserve_steps", 90))
+        self.vlm_on = _vlm_enabled(ctx)
         self.sheet = sheet
+        self._orig_home_quat = (
+            np.asarray(ctx.episode.home_quat, dtype=float).copy()
+            if getattr(ctx.episode, "home_quat", None) is not None else None
+        )
+        self.target_yaw: float = 0.0
+        self._grasp_min_z: float = 1.0
 
-        self.belt = fixtures["belt"]
-        self.bin_xy = np.asarray(fixtures["bin_xy"], dtype=float)
-        self.bin_top = float(fixtures["bin_top"])
-        self.button_xy = np.asarray(fixtures["button_xy"], dtype=float)
-        self.button_top = float(fixtures["button_top"])
-        self.fixtures_uncertain = bool(fixtures["uncertain"])
+        self.target_counts = dict(target_counts)
+        self.preferred_order = list(preferred_order)
+        self.in_bin = {c: 0 for c in self.target_counts}
 
-        self.tracker = CubeTracker(self.belt, self.bin_xy, self.button_xy)
-        self.fc = pr.FailureCounter(reperceive_after=2, give_up_after=4, log=self.log)
+        self.layout = layout
+        self.table_z = float(layout.table_z)
+        self.belt = layout.belt
+        self.bin_xy = layout.bin_info.xy.copy() if layout.bin_info is not None else None
+        self.bin_top = float(layout.bin_info.top_z) if layout.bin_info is not None else 0.045
+        self.button_xy = layout.button_info.xy.copy() if layout.button_info is not None else None
+        self.button_top = float(layout.button_info.top_z) if layout.button_info is not None else 0.033
+        self.bin_wrist_refined = False
+        self.button_wrist_refined = False
+
+        self.tracker = bp.CubeTracker(self.belt)
+        self.tracker.update(0, init_dets)
+        self.last_dets = init_dets
+
+        self.fc = pr.FailureCounter(reperceive_after=2, give_up_after=8, log=self.log)
         self.ladder = pr.FallbackLadder(log=self.log)
 
-        # Stage machine state: wait_ready | pick | lift | place_in_bin | discard_wrong | press_button
-        self.mode = "wait_ready"
-        self.target_tid: Optional[int] = None
-        self.target_colour: Optional[str] = None
-        self.target_xy = np.array([0.0, 0.0], dtype=float)
-        self.target_top = self.base_z + 0.040
-        self.held_colour: Optional[str] = None
-        self.held_verified = False
-
-        # Counters & timers
+        # State machine
+        self.state = "WAIT"
+        self.state_enter_step = 0
         self._changed = True
-        self._stage_step = 0
-        self._hover_steps = 0
-        self._low_pregrasp_steps = 0
-        self._pregrasp_cooldown = 0
-        self._grasp_hold_steps = 0
-        self._prev_finger = 0.04
-        self._empty_close_steps = 0
-        self._jam_steps = 0
-        self._retreat_unstick = 0
-        self._open_over_bin_steps = 0
-        self._policy_steps_in_pick = 0
-        self._conv_rejects = 0
-        self._conv_prompt_idx = 0
-        self._press_attempts = 0
-        self._wait_after_discard = 0
-        self._last_scan_step = -999
-        self._dropped_early_count = 0
-        self._wrong_grasp_count = 0
-        self._pregrasp_descents = 0
-        self._transport_assists = 0
-        self._button_assists = 0
-        self._model_triggers: Dict[str, int] = {}
-        self._step = 0
+        self._stage_cache: Optional[Stage] = None
+        self._last_replan_step = -100
+        self._last_goal = np.array([0.0, 0.0, 0.25], dtype=float)
 
-        # White-balance gain estimated once from initial front frame (optional)
-        self._wb_gain = None
+        # Active grasp/transport tracking
+        self.target_tid: Optional[int] = None
+        self.target_color: Optional[str] = None
+        self.target_xy_frozen: Optional[np.ndarray] = None
+        self.target_z_top: float = self.table_z + 0.040
+        self.held_color: Optional[str] = None
+
+        # Step counters for robust transitions
+        self._grasp_hold_count = 0
+        self._empty_close_count = 0
+        self._slip_count = 0
+        self._hover_steps = 0
+        self._hover_rescues = 0
+        self._upward_rejects = 0
+        self._last_approach_name = "lead_8.5"
+        self._prev_z = 0.50
+        self._drop_hold_steps = 0
+        self._btn_close_steps = 0
+        self._btn_press_attempts = 0
+        self._btn_low_steps = 0
+        self._vlm_wait_checked = False
+        self._vlm_color_overrides: dict[int, str] = {}  # track id -> VLM verified color
+        self._held_wrist_votes: list[tuple[str, float, float]] = []
+        self._pending_forced: Optional[dict] = None
+        self._reject_drops = 0
+        self._slips = 0
+        self._empty_closes = 0
+        self._vlm_triggers: list[str] = []
 
         # Premise monitor
-        reserve = int(ctx.opts.get("reserve_steps", 140))
-        self._conv_rejects = 0
-        self._conv_prompt_idx = 0
-        self._in_forced_steps = 0
         self.monitor = PremiseMonitor(
-            [TargetCubeValidPremise(self), FixturesValidPremise(self)],
-            step_limit=ctx.step_limit,
-            reserve=reserve,
-            quiet=2 if self.belt is not None else 4,
-            quiet_max=6 if self.belt is not None else 20,
-            max_rebuilds=2,
-            rebuild=self._rebuild_from_premise,
-            on_resolved=self._on_premise_resolved,
-            log=self.log,
-            trace=ctx.trace,
+            [FixtureLocatedPremise(self), TargetTrackPremise(self)],
+            step_limit=self.step_limit, reserve=self.reserve,
+            rebuild=self._premise_rebuild, on_resolved=self._premise_resolved,
+            log=self.log, trace=ctx.trace,
         )
 
-        # Initial perception on step 0
-        o0 = ctx.episode.obs
-        self.tracker.update(o0, 0)
-        self._last_scan_step = 0
-        self._select_next_stage(o0, 0, init=True)
+    # ------------------------------------------------------------------ properties & helpers
+    @property
+    def is_moving_scene(self) -> bool:
+        if self.belt.present:
+            return True
+        return self.belt.vel_ready and float(np.linalg.norm([self.belt.vx, self.belt.vy])) > 0.0005
 
     @property
-    def base_z(self) -> float:
-        return float(self.belt["top"]) if self.belt is not None else 0.0
+    def remaining(self) -> dict[str, int]:
+        return {c: max(0, self.target_counts[c] - self.in_bin.get(c, 0)) for c in self.target_counts}
 
-    def remaining(self) -> Dict[str, int]:
-        return {c: self.req[c] - self.delivered.get(c, 0) for c in self.req if self.delivered.get(c, 0) < self.req[c]}
+    @property
+    def all_filled(self) -> bool:
+        return all(v <= 0 for v in self.remaining.values()) and sum(self.target_counts.values()) > 0
 
-    def total_remaining(self) -> int:
-        return sum(self.remaining().values())
+    def _effective_color(self, tr: bp.CubeTrack) -> str:
+        if tr.tid in self._vlm_color_overrides:
+            return self._vlm_color_overrides[tr.tid]
+        return tr.best_color
 
-    def _ready_pose(self) -> np.ndarray:
-        if self.belt is not None:
-            bx0, bx1, by0, by1 = self.belt["bounds"]
-            # Park slightly behind belt center so front view of belt is 100% unoccluded
-            rx = float(np.clip(bx0 - 0.02, -0.22, -0.05))
-            ry = float(0.5 * (by0 + by1))
-            if self.tracker.is_moving:
-                u = self.tracker.v_belt / max(self.tracker.speed, 1e-6)
-                ry = float(np.clip(ry - 0.06 * u[1], -0.15, 0.15))
-            return np.array([rx, ry, 0.21], dtype=float)
-        return np.array([-0.10, 0.0, 0.22], dtype=float)
+    def _enter(self, new_state: str, step: int, reason: str = "") -> str:
+        old = self.state
+        self.state = new_state
+        self.state_enter_step = step
+        self._changed = True
+        self._stage_cache = None
+        self._last_replan_step = step
+        if new_state == "GRASP":
+            self._grasp_hold_count = 0
+            self._empty_close_count = 0
+            self._hover_steps = 0
+            self._hover_rescues = 0
+            self._upward_rejects = 0
+            self._grasp_min_z = 1.0
+        elif new_state in ("WAIT", "LIFT_VERIFY", "TRANSPORT_BIN", "DROP_BIN", "REJECT_MOVE", "REJECT_DROP",
+                           "BUTTON_APPROACH", "BUTTON_CLOSE", "BUTTON_PRESS"):
+            if self._orig_home_quat is not None:
+                self.ctx.episode.home_quat = self._orig_home_quat.copy()
+        if new_state == "LIFT_VERIFY":
+            self._slip_count = 0
+            self._held_wrist_votes = []
+        elif new_state == "DROP_BIN":
+            self._drop_hold_steps = 0
+        elif new_state == "BUTTON_CLOSE":
+            self._btn_close_steps = 0
+        elif new_state == "BUTTON_PRESS":
+            self._btn_low_steps = 0
+        return f"state {old}->{new_state}" + (f" ({reason})" if reason else "")
 
-    def _safe_discard_xy(self) -> np.ndarray:
-        if self.belt is not None:
-            p_now = self.ctx.episode.obs.p[:2]
-            # If already safely over the belt away from bin & button, drop immediately right here (saves 40+ steps!)
-            if np.linalg.norm(p_now - self.bin_xy) >= 0.16 and np.linalg.norm(p_now - self.button_xy) >= 0.14:
-                return p_now.copy()
-            bx0, bx1, by0, by1 = self.belt["bounds"]
-            return np.array([float(0.5 * (bx0 + bx1)), float(0.5 * (by0 + by1))], dtype=float)
-        # Static tabletop: pick a corner farthest from both bin and button
-        candidates = [
-            np.array([0.12, 0.22]), np.array([0.12, -0.22]),
-            np.array([-0.05, 0.24]), np.array([-0.05, -0.24]),
-        ]
-        return max(candidates, key=lambda p: min(np.linalg.norm(p - self.bin_xy), np.linalg.norm(p - self.button_xy)))
+    def _premise_rebuild(self, names, window, why):
+        return None
 
-    def _make_bumps(self, goal_xy: np.ndarray, exclude_button: bool = False,
-                    exclude_tid: Optional[int] = None) -> List[Bump]:
-        """Build fresh Bump objects per stage (never shared across stages)."""
-        bumps: List[Bump] = []
-        if not exclude_button:
-            if np.linalg.norm(goal_xy - self.button_xy) > 0.075:
-                bumps.append(Bump("button", np.array([self.button_xy[0], self.button_xy[1], self.button_top]),
-                                  np.array([0.052, 0.052, 0.075]), weight=1.5))
-        if self.mode == "pick":
-            for tid, tr in self.tracker.tracks.items():
-                if tid == exclude_tid or tr.unseen > 4:
+    def _premise_resolved(self, name, res):
+        if name == "fixtures_located" and isinstance(res.value, dict):
+            self.bin_xy = np.asarray(res.value["bin"], dtype=float)
+            self.button_xy = np.asarray(res.value["button"], dtype=float)
+
+    def get_active_track(self) -> Optional[bp.CubeTrack]:
+        if self.target_tid is not None and self.target_tid in self.tracker.tracks:
+            return self.tracker.tracks[self.target_tid]
+        # Try re-binding by proximity + color if track id flickered
+        if self.target_xy_frozen is not None and self.target_color is not None:
+            best, best_d = None, 0.055
+            gvel = self.tracker.global_vel if self.belt.vel_ready else None
+            for tr in self.tracker.tracks.values():
+                if self._effective_color(tr) != self.target_color:
                     continue
-                pxy = tr.predict(self._step, self.tracker.v_belt)
-                d = float(np.linalg.norm(pxy - goal_xy))
-                if 0.074 < d < 0.16:
-                    bumps.append(Bump(f"cube_{tid}", np.array([pxy[0], pxy[1], tr.top * 0.5]),
-                                      np.array([0.024, 0.024, max(0.045, tr.top + 0.01)]), weight=0.7))
+                p = tr.predict(self.tracker.last_step, gvel)
+                d = float(np.linalg.norm(p - self.target_xy_frozen))
+                if d < best_d:
+                    best_d, best = d, tr
+            if best is not None:
+                self.target_tid = best.tid
+                return best
+        return None
+
+    def track_exit_steps(self, tr: bp.CubeTrack, step: int) -> float:
+        """Estimated steps until track exits the reachable belt region (with 5cm exit margin)."""
+        if not self.is_moving_scene:
+            return 9999.0
+        vx, vy = self.belt.vx, self.belt.vy
+        speed = float(np.hypot(vx, vy))
+        if speed < 0.0003:
+            return 9999.0
+        p = tr.predict(step, self.tracker.global_vel)
+        t_lim = 9999.0
+        margin = 0.055
+        if vy > 0.0002:
+            t_lim = min(t_lim, (self.belt.y_max - margin - p[1]) / vy)
+        elif vy < -0.0002:
+            t_lim = min(t_lim, (p[1] - (self.belt.y_min + margin)) / (-vy))
+        if vx > 0.0002:
+            t_lim = min(t_lim, (self.belt.x_max - margin - p[0]) / vx)
+        elif vx < -0.0002:
+            t_lim = min(t_lim, (p[0] - (self.belt.x_min + margin)) / (-vx))
+        return float(t_lim)
+
+    def _safe_xy_clamp(self, xy: np.ndarray) -> np.ndarray:
+        x = float(np.clip(xy[0], -0.43, 0.28))
+        y = float(np.clip(xy[1], -0.38, 0.38))
+        if self.belt.present:
+            x_lo = self.belt.x_min + (0.04 if self.belt.vx < -0.0002 else 0.010)
+            x_hi = self.belt.x_max - (0.04 if self.belt.vx > 0.0002 else 0.008)
+            y_lo = self.belt.y_min + (0.04 if self.belt.vy < -0.0002 else 0.010)
+            y_hi = self.belt.y_max - (0.04 if self.belt.vy > 0.0002 else 0.010)
+            x = float(np.clip(x, x_lo, max(x_lo, x_hi)))
+            y = float(np.clip(y, y_lo, max(y_lo, y_hi)))
+        return np.array([x, y], dtype=float)
+
+    def _select_target(self, o) -> Optional[bp.CubeTrack]:
+        rem = self.remaining
+        needed_colors = [c for c, n in rem.items() if n > 0]
+        if not needed_colors:
+            return None
+        gvel = self.tracker.global_vel if self.belt.vel_ready else None
+        candidates: list[tuple[float, bp.CubeTrack]] = []
+
+        for tr in self.tracker.tracks.values():
+            if tr.missed > 3:
+                continue
+            col = self._effective_color(tr)
+            if col not in needed_colors:
+                continue
+            if self.is_moving_scene and tr.age < 2:
+                continue
+            p = tr.predict(o.step, gvel)
+            # Reachability check in Panda workspace
+            if p[0] < -0.42 or p[0] > 0.26 or abs(p[1]) > 0.36:
+                continue
+            dist_3d = float(np.linalg.norm(o.p - np.array([p[0], p[1], tr.z_top + 0.05])))
+            dist_eef = float(np.linalg.norm(o.p[:2] - p))
+            if self.is_moving_scene:
+                t_exit = self.track_exit_steps(tr, o.step)
+                t_reach = dist_3d / 0.010 + 22.0
+                if t_exit < t_reach + 14.0:
+                    continue
+                urgency = t_exit
+                score = urgency + 0.3 * (dist_3d / 0.010)
+            else:
+                # Static table: respect preferred_order when available, else nearest with good clearance
+                ord_idx = self.preferred_order.index(col) if col in self.preferred_order else 5
+                # Penalty if very close to button or bin
+                clr_pen = 0.0
+                if self.button_xy is not None and float(np.linalg.norm(p - self.button_xy)) < 0.09:
+                    clr_pen += 0.3
+                if self.bin_xy is not None and float(np.linalg.norm(p - self.bin_xy)) < 0.09:
+                    clr_pen += 0.3
+                # Penalty for cubes with recent failures (rotate cleanly to easier cubes of same color!)
+                fail_pen = 0.85 * self.fc.count(f"track_{tr.tid}")
+                score = ord_idx * 10.0 + dist_eef + clr_pen + fail_pen
+            candidates.append((score, tr))
+
+        if not candidates:
+            return None
+        candidates.sort(key=lambda x: x[0])
+        return candidates[0][1]
+
+    def _fresh_bumps(self, exclude_tid: Optional[int] = None, include_bin: bool = True,
+                     include_button: bool = True, include_cubes: bool = False,
+                     goal_xy: Optional[np.ndarray] = None) -> list[Bump]:
+        """Build a brand-new list of non-target Bump instances (never shared across stages, never blocking goal)."""
+        bumps: list[Bump] = []
+
+        def _add_clipped(name: str, xy: np.ndarray, zc: float, hxy: float, hz: float, weight: float):
+            if goal_xy is not None:
+                d = float(np.linalg.norm(xy - goal_xy[:2]))
+                if d < 0.040:
+                    return  # never put a bump directly on top of stage goal
+                hxy = min(hxy, max(0.022, d - 0.022))
+            bumps.append(Bump(name, np.array([xy[0], xy[1], zc]), np.array([hxy, hxy, hz]), weight=weight))
+
+        if include_button and self.button_xy is not None:
+            _add_clipped("button", self.button_xy, self.table_z + 0.025, 0.056, 0.052, 3.0)
+        if include_bin and self.bin_xy is not None:
+            _add_clipped("bin", self.bin_xy, self.table_z + 0.025, 0.062, 0.052, 2.0)
+        if include_cubes:
+            gvel = self.tracker.global_vel if self.belt.vel_ready else None
+            for tr in self.tracker.tracks.values():
+                if tr.tid == exclude_tid:
+                    continue
+                p = tr.predict(self.tracker.last_step, gvel)
+                _add_clipped(f"cube_{tr.tid}", p, tr.z_top * 0.5, 0.025, tr.z_top + 0.008, 0.9)
         return bumps
 
-    def _pick_target_cube(self, o, step: int) -> Optional[CubeTrack]:
-        rem = self.remaining()
-        if not rem:
-            return None
-        active = self.tracker.active_tracks(step, max_unseen=6)
-        # Count available tracks per needed colour (for scarcity scoring)
-        avail_by_col: Dict[str, int] = {}
-        cands: List[Tuple[float, CubeTrack]] = []
-        for tr in active:
-            if tr.colour not in rem:
-                continue
-            pxy = tr.predict(step, self.tracker.v_belt)
-            if self.tracker.is_moving:
-                t_travel = float(np.linalg.norm(o.p[:2] - pxy)) / 0.017
-                t_exit = self.tracker.belt_exit_steps(pxy)
-                if t_exit - t_travel < 24:
-                    continue
-            avail_by_col[tr.colour] = avail_by_col.get(tr.colour, 0) + 1
-
-        for tr in active:
-            if tr.colour not in rem:
-                continue
-            pxy = tr.predict(step, self.tracker.v_belt)
-            fails = self.fc.fails.get(f"t{tr.tid}", 0)
-            if fails >= 4:
-                continue
-            if self.tracker.is_moving:
-                t_travel = float(np.linalg.norm(o.p[:2] - pxy)) / 0.017
-                t_exit = self.tracker.belt_exit_steps(pxy)
-                margin = t_exit - t_travel
-                if margin < 24:
-                    continue
-                # Rarest needed colour first, then earliest reachable deadline (small margin >= 35)
-                scarcity = avail_by_col.get(tr.colour, 1)
-                margin_pen = 45.0 if margin < 36 else 0.0
-                hits_pen = 12.0 if tr.hits < 2 else 0.0
-                score = scarcity * 45.0 + margin + margin_pen + hits_pen + fails * 60.0
-                cands.append((score, tr))
-            else:
-                # Static tabletop: prefer isolated cubes (few close neighbors), low failure count, close to TCP
-                d_tcp = float(np.linalg.norm(pxy - o.p[:2]))
-                min_nb = 999.0
-                for other in active:
-                    if other.tid == tr.tid:
-                        continue
-                    min_nb = min(min_nb, float(np.linalg.norm(other.predict(step, self.tracker.v_belt) - pxy)))
-                crowd_pen = max(0.0, 0.08 - min_nb) * 3.0
-                btn_pen = max(0.0, 0.11 - float(np.linalg.norm(pxy - self.button_xy))) * 2.0
-                score = d_tcp + crowd_pen + btn_pen + fails * 0.35
-                cands.append((score, tr))
-        if not cands:
-            return None
-        cands.sort(key=lambda x: x[0])
-        return cands[0][1]
-
-    def _select_next_stage(self, o, step: int, init: bool = False):
-        if self.total_remaining() <= 0:
-            self.mode = "press_button"
-            self.target_tid = None
-            self.target_colour = None
-            self._stage_step = 0
-            self._hover_steps = 0
-            self._press_attempts = 0
-            self._changed = True
-            return
-        tr = self._pick_target_cube(o, step)
-        if tr is None:
-            if self.mode != "wait_ready" or init:
-                self.mode = "wait_ready"
-                self.target_tid = None
-                self.target_colour = None
-                self._stage_step = 0
-                self._hover_steps = 0
-                self._changed = True
-            return
-        self.mode = "pick"
-        self.target_tid = tr.tid
-        self.target_colour = tr.colour
-        self.target_xy = tr.predict(step, self.tracker.v_belt).copy()
-        self.target_top = float(tr.top)
-        self._stage_step = 0
-        self._hover_steps = 0
-        self._low_pregrasp_steps = 0
-        self._pregrasp_cooldown = 0
-        self._grasp_hold_steps = 0
-        self._empty_close_steps = 0
-        self._jam_steps = 0
-        self._policy_steps_in_pick = 0
-        self._changed = True
-
-    def _current_target_xy(self, lead_steps: float = 0.0) -> np.ndarray:
-        if self.target_tid is not None and self.target_tid in self.tracker.tracks:
-            tr = self.tracker.tracks[self.target_tid]
-            xy = tr.predict(self._step, self.tracker.v_belt)
-            self.target_xy = xy.copy()
-            self.target_top = float(tr.top)
-        else:
-            xy = self.target_xy
-        # On retries, apply a small approach offset so we never repeat an identical jammed grasp
-        offs = [(0.0, 0.0), (0.012, 0.0), (-0.012, 0.0), (0.0, 0.012), (0.0, -0.012)]
-        fails = self.fc.fails.get(f"t{self.target_tid}", 0) if self.target_tid is not None else 0
-        ox, oy = offs[fails % len(offs)] if not self.tracker.is_moving else (0.0, 0.0)
-        return xy + self.tracker.v_belt * lead_steps + np.array([ox, oy], dtype=float)
-
-    def _rebuild_from_premise(self, window, info) -> Optional[Resolution]:
-        # Re-detect fixtures via answer_sheet if fixture premise broke
-        if "fixtures_valid" in window.broken and self.sheet is not None:
-            o = window.frames[-1][1] if window.frames else self.ctx.episode.obs
-            fx = detect_fixtures(pg.frame_from_obs(o, "front"), sheet=self.sheet, log=self.log)
-            self._model_triggers["fixture_rebuild"] = self._model_triggers.get("fixture_rebuild", 0) + 1
-            slim = {k: (v.tolist() if isinstance(v, np.ndarray) else v) for k, v in fx.items() if k != "scene"}
-            return Resolution(not fx["uncertain"], slim, "model", uncertain=fx["uncertain"])
-        return None
-
-    def _on_premise_resolved(self, name: str, res: Resolution):
-        if name == "target_cube_valid" and self.mode == "pick":
-            o = self.ctx.episode.obs
-            if o.cmd_gripper < 0 or o.finger < 0.034 or o.p[2] < self.target_top + 0.025:
-                return  # never abort an active grasp!
-            self.tracker.update(o, self._step, protected_tid=self.target_tid)
-            self._last_scan_step = self._step
-            self._select_next_stage(o, self._step)
-        elif name == "fixtures_valid" and isinstance(res.value, dict):
-            fx = res.value
-            self.bin_xy = np.asarray(fx["bin_xy"], dtype=float)
-            self.bin_top = float(fx["bin_top"])
-            self.button_xy = np.asarray(fx["button_xy"], dtype=float)
-            self.button_top = float(fx["button_top"])
-            self.tracker.bin_xy = self.bin_xy
-            self.tracker.button_xy = self.button_xy
-            self._changed = True
-
-    def _verify_held_cube(self, o) -> Tuple[Optional[str], bool]:
-        """Verify held cube colour via wrist camera (+ model fallback if uncertain)."""
-        cname, conf, n_px = classify_held_wrist(o, wb_gain=self._wb_gain)
-        rem = self.remaining()
-        if cname is not None and conf >= 0.45:
-            return cname, True
-        # If wrist is ambiguous and we have model budget, ask answer_sheet on the wrist image
-        if self.sheet is not None and self.sheet.calls < self.sheet.max_calls and n_px >= 40:
-            self._model_triggers["held_colour_uncertain"] = self._model_triggers.get("held_colour_uncertain", 0) + 1
-            # Build pseudo-candidates for each colour? Simpler: check if target colour is unambiguous
-            # Note: answer_sheet expects GeoObjects; fallback to target_colour only when well-isolated
-            if self.log:
-                self.log(f"  wrist colour uncertain (raw={cname}, conf={conf:.2f}, px={n_px}); target={self.target_colour}")
-        if cname is not None and n_px >= 100:
-            return cname, False
-        # Fallback: assume target_colour (marked uncertain)
-        return self.target_colour, False
-
-    # -----------------------------------------------------------------------
-    # Runtime interface: stage(), stage_changed(), forced_plan(), before_query(),
-    #                    gripper(), update(), ledger()
-    # -----------------------------------------------------------------------
-    def stage(self) -> Stage:
-        if self.mode == "wait_ready":
-            goal = self._ready_pose()
-            return Stage(
-                name="wait_ready",
-                goal=goal,
-                sigma=np.array([0.03, 0.03, 0.03]),
-                workspace=Workspace(goal, radius=0.0, z_max=0.0),
-                bumps=self._make_bumps(goal[:2]),
-                prompt="wait",
-                gripper=1.0,
-                transit_z=0.22,
-            )
-
-        if self.mode == "pick":
-            lead = 5.0 if self.tracker.is_moving else 0.0
-            txy = self._current_target_xy(lead_steps=lead)
-            low_mode = self._low_pregrasp_steps > 0
-            if self.tracker.is_moving:
-                pre_z = self.target_top + (-0.008 if self._conv_rejects > 0 else -0.003)
-                ws_z = self.target_top + 0.055
-            elif low_mode:
-                pre_z = self.target_top + 0.005
-                ws_z = self.target_top + 0.045
-            else:
-                pre_z = self.target_top + 0.050
-                ws_z = self.target_top + 0.115
-            goal = np.array([txy[0], txy[1], pre_z], dtype=float)
-            ws_r = 0.060 if self.tracker.is_moving else 0.055
-            col = self.target_colour or "red"
-            # Retry / reject changes prompt phrasing (matches original RoboMME subgoals)
-            fails = self.fc.fails.get(f"t{self.target_tid}", 0) + self._conv_prompt_idx
-            if fails == 0 and not low_mode:
-                prompt = f"pick up the {col} cube"
-            elif (fails % 2 == 1) or low_mode:
-                prompt = f"pick up the first {col} cube"
-            else:
-                prompt = "pick up the cube"
-            return Stage(
-                name=f"pick_{col}",
-                goal=goal,
-                sigma=np.array([0.022, 0.022, 0.028]),
-                workspace=Workspace(goal, radius=ws_r, z_max=ws_z, guard=0.50),
-                bumps=self._make_bumps(txy, exclude_tid=self.target_tid),
-                prompt=prompt,
-                gripper=1.0,
-                transit_z=0.20,
-            )
-
-        if self.mode == "lift":
-            p_now = self.ctx.episode.obs.p
-            goal = np.array([p_now[0], p_now[1], 0.175], dtype=float)
-            return Stage(
-                name="lift_cube",
-                goal=goal,
-                sigma=np.array([0.04, 0.04, 0.025]),
-                workspace=Workspace(goal, radius=0.08, z_max=0.24),
-                bumps=self._make_bumps(goal[:2]),
-                prompt="put it into the bin",
-                gripper=-1.0,
-                transit_z=0.20,
-            )
-
-        if self.mode == "place_in_bin":
-            drop_z = 0.178 if self.belt is not None else 0.195
-            goal = np.array([self.bin_xy[0], self.bin_xy[1], drop_z], dtype=float)
-            return Stage(
-                name="place_in_bin",
-                goal=goal,
-                sigma=np.array([0.020, 0.020, 0.025]),
-                workspace=Workspace(goal, radius=0.045, z_max=0.25, guard=0.4),
-                bumps=self._make_bumps(self.bin_xy),
-                prompt="put it into the bin",
-                gripper=-1.0,
-                transit_z=0.21,
-            )
-
-        if self.mode == "discard_wrong":
-            sxy = self._safe_discard_xy()
-            goal = np.array([sxy[0], sxy[1], 0.14], dtype=float)
-            return Stage(
-                name="discard_wrong",
-                goal=goal,
-                sigma=np.array([0.025, 0.025, 0.025]),
-                workspace=Workspace(goal, radius=0.0, z_max=0.0),
-                bumps=self._make_bumps(sxy),
-                prompt="put it down",
-                gripper=-1.0,
-                transit_z=0.21,
-            )
-
-        # press_button
-        goal = np.array([self.button_xy[0], self.button_xy[1], self.button_top + 0.065], dtype=float)
-        return Stage(
-            name="press_button",
-            goal=goal,
-            sigma=np.array([0.018, 0.018, 0.025]),
-            workspace=Workspace(goal, radius=0.045, z_max=0.16),
-            bumps=[],
-            prompt="press the button",
-            gripper=-1.0,
-            transit_z=0.20,
-        )
-
-    def stage_changed(self) -> bool:
-        c = self._changed
-        self._changed = False
-        return c
-
-    def _channel_stage(self, name: str, goal: np.ndarray, grip: float,
-                       bumps: Optional[List[Bump]] = None, transit_z: float = 0.20) -> Stage:
-        return Stage(
-            name=name,
-            goal=np.asarray(goal, dtype=float),
-            sigma=np.array([0.018, 0.018, 0.020]),
-            workspace=Workspace(np.asarray(goal, dtype=float), radius=0.0, z_max=0.0),
-            bumps=bumps if bumps is not None else [],
-            prompt="",
-            gripper=grip,
-            transit_z=transit_z,
-        )
-
-    def forced_plan(self, o) -> Optional[dict]:
-        """Channel-potential field motions (never closes gripper to grasp!)."""
-        # 1. Wait-ready: hold open gripper at ready pose cleanly out of camera view
-        if self.mode == "wait_ready":
-            goal = self._ready_pose()
-            ch = self._channel_stage("channel_wait_ready", goal, grip=1.0, bumps=self._make_bumps(goal[:2]), transit_z=0.22)
-            pts, _ = correction_path(ch, o.p, steps=6, max_step=0.015, budget=0.15)
-            return {"name": "wait_ready", "points": pts, "grippers": [1.0] * len(pts)}
-
-        # 2. Pick stage:
-        #    (a) Conveyor moving cube: bring OPEN gripper to velocity-led pre-grasp right over cube
-        #        before handing off to policy to close!
-        #    (b) Static cube hover recovery: if policy hovers above cube without descending, bring
-        #        OPEN gripper down to pre-grasp height and hand back to policy to close!
-        if self.mode == "pick":
-            if self._retreat_unstick > 0:
-                self._retreat_unstick = 0
-                g_up = np.array([o.p[0], o.p[1], max(0.145, self.target_top + 0.095)], dtype=float)
-                ch = self._channel_stage("channel_unstick_up", g_up, grip=1.0, bumps=[], transit_z=0.18)
-                pts, _ = correction_path(ch, o.p, steps=7, max_step=0.016, budget=0.12)
-                return {"name": "unstick_retreat_open", "points": pts, "grippers": [1.0] * len(pts)}
-            if self.tracker.is_moving:
-                # Lead depends on distance (intercept guidance!) and lowers slightly after a policy upward rejection
-                txy_now = self._current_target_xy(lead_steps=0.0)
-                t_flight = min(22.0, float(np.linalg.norm(o.p[:2] - txy_now)) / 0.018)
-                txy_int = self._current_target_xy(lead_steps=max(5.0, t_flight + 4.8))
-                pre_z = self.target_top + (-0.010 if self._conv_rejects > 0 else -0.005)
-                d_xy = float(np.linalg.norm(o.p[:2] - txy_int))
-                # Bring OPEN gripper cleanly centered (<= 1.4cm) at pre-grasp height before policy handoff
-                if d_xy > 0.014 or o.p[2] > pre_z + 0.010 or self._conv_rejects > 0:
-                    far = d_xy > 0.055
-                    z_tgt = max(pre_z, self.target_top + 0.085) if far else pre_z
-                    n_steps = 7 if far else 5
-                    step_sz = 0.021 if far else 0.016
-                    pts = []
-                    p_cur = o.p.copy()
-                    for k in range(n_steps):
-                        lead_k = (t_flight + 4.5) if far else (4.8 + k)
-                        xy_k = self._current_target_xy(lead_steps=lead_k)
-                        g_k = np.array([xy_k[0], xy_k[1], z_tgt], dtype=float)
-                        # Only keep button bump during final vertical pre-grasp descent so nearby cubes don't stall tracking
-                        b_list = ([Bump("button", np.array([self.button_xy[0], self.button_xy[1], self.button_top]),
-                                        np.array([0.052, 0.052, 0.075]), weight=1.5)]
-                                  if (not far and np.linalg.norm(xy_k - self.button_xy) > 0.075)
-                                  else self._make_bumps(xy_k, exclude_tid=self.target_tid))
-                        ch = self._channel_stage("channel_pregrasp_track", g_k, grip=1.0, bumps=b_list, transit_z=0.19)
-                        seg, _ = correction_path(ch, p_cur, steps=1, max_step=step_sz, budget=0.03)
-                        p_cur = seg[-1]
-                        pts.append(p_cur.copy())
-                    self._pregrasp_descents += 1
-                    self._in_forced_steps = len(pts)
-                    if not far and self._conv_rejects > 0:
-                        # Hand back to policy immediately after this 5-step deeper straddle
-                        self._conv_rejects = 0
-                    return {"name": "pregrasp_track_open", "points": np.array(pts), "grippers": [1.0] * len(pts)}
-                # Otherwise we are right at pre-grasp over the moving cube -> hand off to POLICY to close!
-                return None
-
-            # Static tabletop: bounded hover recovery (open gripper only!)
-            rem_steps = (self.ctx.step_limit - self._step) if self.ctx.step_limit else 999
-            hover_lim = 14 if rem_steps < 300 else 20
-            if self._hover_steps >= hover_lim and self._pregrasp_cooldown <= 0:
-                txy = self._current_target_xy(0.0)
-                pre_z = max(0.028, self.target_top - 0.006)  # open fingers right over cube top
-                g = np.array([txy[0], txy[1], pre_z], dtype=float)
-                d_xy = float(np.linalg.norm(o.p[:2] - txy))
-                # Only keep button bump when descending vertically over target so nearby cubes don't stall descent
-                v_bumps = [Bump("button", np.array([self.button_xy[0], self.button_xy[1], self.button_top]),
-                                np.array([0.052, 0.052, 0.075]), weight=1.5)] if np.linalg.norm(txy - self.button_xy) > 0.075 else []
-                ch = self._channel_stage("channel_pregrasp_hover", g, grip=1.0,
-                                         bumps=(v_bumps if d_xy < 0.045 else self._make_bumps(txy, exclude_tid=self.target_tid)),
-                                         transit_z=0.18)
-                pts, _ = correction_path(ch, o.p, steps=12, max_step=0.012, budget=0.16)
-                self._hover_steps = 0
-                self._low_pregrasp_steps = 28
-                self._pregrasp_cooldown = 28  # 12 steps descent + >= 16 steps policy chunk before another descent
-                self._pregrasp_descents += 1
-                return {"name": "pregrasp_descent_open", "points": pts, "grippers": [1.0] * len(pts)}
-            return None
-
-        # 3. Lift stage: if policy doesn't lift quickly after grasping, lift straight up with closed gripper
-        if self.mode == "lift":
-            lift_wait = 4 if self.belt is not None else 12
-            if self._stage_step >= lift_wait:
-                goal = np.array([o.p[0], o.p[1], 0.175], dtype=float)
-                ch = self._channel_stage("channel_lift", goal, grip=-1.0, bumps=self._make_bumps(goal[:2]), transit_z=0.20)
-                pts, _ = correction_path(ch, o.p, steps=8, max_step=0.015, budget=0.15)
-                return {"name": "lift_held_cube", "points": pts, "grippers": [-1.0] * len(pts)}
-            return None
-
-        # 4. Place in bin: prefer policy on familiar grey bin, assist transport/release on conveyor/unfamiliar bin or hover
-        if self.mode == "place_in_bin":
-            drop_z = 0.178 if self.belt is not None else 0.195
-            goal = np.array([self.bin_xy[0], self.bin_xy[1], drop_z], dtype=float)
-            d_xy = float(np.linalg.norm(o.p[:2] - self.bin_xy))
-            # If gripper already opened over bin, hold steady to let cube fall & delete
-            if self._open_over_bin_steps > 0:
-                pts = np.tile(np.array([self.bin_xy[0], self.bin_xy[1], max(drop_z, o.p[2])]), (4, 1))
-                return {"name": "hold_bin_release", "points": pts, "grippers": [1.0] * 4}
-            # In conveyor mode (unfamiliar tan bin behind belt), or if policy hovers > 16 steps: channel transport + release
-            if self.belt is not None or self._hover_steps >= 18:
-                if d_xy > 0.020 or o.p[2] < drop_z - 0.025:
-                    # Transit high first if far from bin
-                    z_tgt = max(drop_z, 0.195) if d_xy > 0.08 else drop_z
-                    g_tr = np.array([self.bin_xy[0], self.bin_xy[1], z_tgt], dtype=float)
-                    ch = self._channel_stage("channel_bin_transport", g_tr, grip=-1.0,
-                                             bumps=self._make_bumps(self.bin_xy), transit_z=0.21)
-                    pts, _ = correction_path(ch, o.p, steps=10, max_step=0.020, budget=0.22)
-                    self._transport_assists += 1
-                    return {"name": "transport_to_bin", "points": pts, "grippers": [-1.0] * len(pts)}
-                # Positioned accurately over bin center -> open gripper to release!
-                pts = np.tile(goal, (8, 1))
-                self._transport_assists += 1
-                return {"name": "release_in_bin", "points": pts, "grippers": [1.0] * 8}
-            return None
-
-        # 5. Discard wrong cube safely away from bin & button
-        if self.mode == "discard_wrong":
-            sxy = self._safe_discard_xy()
-            d_xy = float(np.linalg.norm(o.p[:2] - sxy))
-            if self._wait_after_discard == 0:
-                if d_xy > 0.030:
-                    g = np.array([sxy[0], sxy[1], 0.17], dtype=float)
-                    ch = self._channel_stage("channel_discard_move", g, grip=-1.0, bumps=self._make_bumps(sxy), transit_z=0.21)
-                    pts, _ = correction_path(ch, o.p, steps=10, max_step=0.016, budget=0.18)
-                    return {"name": "discard_transport", "points": pts, "grippers": [-1.0] * len(pts)}
-                # Lower slightly and open gripper
-                g_low = np.array([sxy[0], sxy[1], 0.11], dtype=float)
-                ch = self._channel_stage("channel_discard_drop", g_low, grip=1.0, bumps=self._make_bumps(sxy), transit_z=0.18)
-                pts, _ = correction_path(ch, o.p, steps=6, max_step=0.012, budget=0.10)
-                pts_hold = np.vstack([pts, np.tile(pts[-1], (5, 1))])
-                self._wait_after_discard = 1
-                return {"name": "discard_release", "points": pts_hold, "grippers": [1.0] * len(pts_hold)}
-            # Retreat upward after discard
-            g_up = np.array([sxy[0], sxy[1], 0.20], dtype=float)
-            ch = self._channel_stage("channel_discard_up", g_up, grip=1.0, bumps=self._make_bumps(sxy), transit_z=0.21)
-            pts, _ = correction_path(ch, o.p, steps=6, max_step=0.015, budget=0.12)
-            return {"name": "discard_retreat", "points": pts, "grippers": [1.0] * len(pts)}
-
-        # 6. Press button (degenerate contact channel stage when policy hesitates or conveyor layout)
-        if self.mode == "press_button":
-            if self.belt is not None or self._stage_step >= 20:
-                offsets = [(0.0, 0.0), (0.012, 0.0), (-0.012, 0.0), (0.0, 0.012), (0.0, -0.012)]
-                ox, oy = offsets[self._press_attempts % len(offsets)]
-                bxy = self.button_xy + np.array([ox, oy])
-                d_xy = float(np.linalg.norm(o.p[:2] - bxy))
-                if d_xy > 0.015 or o.p[2] > 0.15:
-                    # Approach high directly above button (smooth IK even near base corners!)
-                    g_hi = np.array([bxy[0], bxy[1], 0.14], dtype=float)
-                    ch = self._channel_stage("channel_button_approach", g_hi, grip=-1.0, bumps=[], transit_z=0.20)
-                    pts, _ = correction_path(ch, o.p, steps=10, max_step=0.016, budget=0.18)
-                    return {"name": "button_approach", "points": pts, "grippers": [-1.0] * len(pts)}
-                # Descend vertically onto button cap to press it (named with "contact")
-                g_lo = np.array([bxy[0], bxy[1], max(0.024, self.button_top - 0.006)], dtype=float)
-                ch = self._channel_stage("channel_contact_press_button", g_lo, grip=-1.0, bumps=[], transit_z=0.16)
-                pts, _ = correction_path(ch, o.p, steps=10, max_step=0.012, budget=0.15)
-                pts = np.vstack([pts, np.tile(pts[-1], (4, 1))])
-                self._press_attempts += 1
-                self._button_assists += 1
-                return {"name": "contact: press button", "points": pts, "grippers": [-1.0] * len(pts)}
-            return None
-
-        return None
+    def _moving_lead_steps(self) -> float:
+        key = f"color_{self.target_color}"
+        off = self.fc.next_approach(key, ["lead_8.5", "lead_10.0", "lead_7.0"])
+        self._last_approach_name = off
+        if off == "lead_10.0":
+            return 10.0
+        if off == "lead_7.0":
+            return 7.0
+        return 8.5
 
     def on_decision(self, dec: dict):
-        if self.mode == "pick" and self.tracker.is_moving and not dec.get("accept", True):
-            if dec.get("reason") == "leaves workspace":
-                # Do NOT sit motionless at z=0.08 for 16 steps! Interrupt on next step and nudge lower + change prompt
-                self._conv_rejects = 1
-                self._conv_prompt_idx += 1
-                self._changed = True
+        """Track consecutive upward bailouts in GRASP so we abort hopeless edge cubes fast."""
+        if self.state != "GRASP":
+            return
+        if (not dec.get("accept")) and dec.get("reason") == "leaves workspace":
+            end = dec.get("chunk_end")
+            if end is not None and float(end[2]) > self.target_z_top + 0.095:
+                self._upward_rejects += 1
+        elif dec.get("accept"):
+            self._upward_rejects = 0
+    def _transit_z(self) -> float:
+        return max(0.195, self.table_z + self.bin_top + 0.140)
 
-    def before_query(self, o) -> List[str]:
-        events: List[str] = []
-        # Fresh scan before policy query in pick/wait modes
-        if self.mode in ("wait_ready", "pick") and (self._step - self._last_scan_step >= 3):
-            self.tracker.update(o, self._step, protected_tid=self.target_tid)
-            self._last_scan_step = self._step
-            if self.mode == "wait_ready":
-                self._select_next_stage(o, self._step)
-                if self.mode == "pick":
-                    events.append(f"target_acquired:{self.target_colour}(t{self.target_tid})")
-        return events
+    def _drop_z(self) -> float:
+        return float(np.clip(self.table_z + self.bin_top + 0.120, 0.155, 0.188))
+
+    def _wait_pose(self) -> np.ndarray:
+        if self.belt.present:
+            # Hover just behind belt center-upstream so front camera has 100% clear view of entire belt
+            vx, vy = self.belt.vx, self.belt.vy
+            y_mid = 0.5 * (self.belt.y_min + self.belt.y_max)
+            if vy > 0.0003:
+                y_w = y_mid - 0.10
+            elif vy < -0.0003:
+                y_w = y_mid + 0.10
+            else:
+                y_w = y_mid - 0.08
+            x_w = float(np.clip(self.belt.x_min - 0.04, -0.26, -0.05))
+            return np.array([x_w, float(np.clip(y_w, -0.25, 0.25)), max(0.24, self.belt.z_surface + 0.22)], dtype=float)
+        return np.array([-0.08, 0.0, 0.28], dtype=float)
+
+    def _reject_pose(self) -> np.ndarray:
+        """Choose a safe discard XY far from both bin and button."""
+        candidates = []
+        if self.belt.present:
+            # Exit end of belt so discarded cube rides off immediately
+            vy = self.belt.vy
+            y_out = self.belt.y_max - 0.04 if vy >= 0 else self.belt.y_min + 0.04
+            candidates.append(np.array([0.5 * (self.belt.x_min + self.belt.x_max), y_out], dtype=float))
+        candidates.extend([
+            np.array([0.14, 0.26], dtype=float),
+            np.array([0.14, -0.26], dtype=float),
+            np.array([-0.05, 0.28], dtype=float),
+            np.array([-0.05, -0.28], dtype=float),
+        ])
+        best_xy, best_d = candidates[0], -1.0
+        for xy in candidates:
+            d_bin = float(np.linalg.norm(xy - self.bin_xy)) if self.bin_xy is not None else 1.0
+            d_btn = float(np.linalg.norm(xy - self.button_xy)) if self.button_xy is not None else 1.0
+            d = min(d_bin, d_btn)
+            if d > best_d:
+                best_d, best_xy = d, xy
+        return np.array([best_xy[0], best_xy[1], 0.16], dtype=float)
+
+    # ------------------------------------------------------------------ VLM verification helpers
+    def _vlm_verify_cubes_in_wait(self, o):
+        """Proactively ask high-effort VLM to identify needed-color cubes when HSV found none."""
+        if not self.vlm_on or self._vlm_wait_checked:
+            return
+        if len(self.last_dets) < 2:
+            return
+        self._vlm_wait_checked = True
+        needed = [c for c, n in self.remaining.items() if n > 0]
+        if not needed:
+            return
+        # Build candidate objects from current tracked cubes
+        cands = []
+        tid_by_cid = {}
+        gvel = self.tracker.global_vel if self.belt.vel_ready else None
+        for idx, tr in enumerate(self.tracker.tracks.values(), start=1):
+            # Find matching det bbox
+            p = tr.predict(o.step, gvel)
+            best_det = min(self.last_dets, key=lambda d: float(np.linalg.norm(d.xy - p)), default=None)
+            if best_det is None or float(np.linalg.norm(best_det.xy - p)) > 0.05:
+                continue
+            cands.append({
+                "id": idx, "bbox": best_det.bbox, "colour": {"name": tr.best_color},
+                "top": round(tr.z_top, 3), "area": round(best_det.area_cm2 * 1e-4, 4),
+                "xy": [round(float(p[0]), 3), round(float(p[1]), 3)],
+            })
+            tid_by_cid[idx] = tr.tid
+        if not cands:
+            return
+        col = needed[0]
+        self._vlm_triggers.append(f"wait_color_verify:{col}@s{o.step}")
+        q = (f"Look closely at all numbered cubes in the current frame (lighting may be dim or tinted). "
+             f"Which numbered cube IDs are {col} cubes? Return all matching IDs, or [] if none are {col}.")
+        ans = self.sheet.ask(q, candidates=cands, current=o.rgb, keys=[], hint="", blends=0, crops=0)
+        if ans.ok and ans.ids:
+            for cid in ans.ids:
+                if cid in tid_by_cid:
+                    self._vlm_color_overrides[tid_by_cid[cid]] = col
+            if self.log:
+                self.log(f"VLM wait color verify: {col} -> cids {ans.ids} ({ans.reason})")
+
+    def _vlm_verify_held_cube(self, o) -> Optional[str]:
+        """Ask high-effort VLM to identify the color of the cube currently held between the fingers in wrist view."""
+        if not self.vlm_on:
+            return None
+        if self.sheet.calls >= self.sheet.max_calls:
+            return None
+        self._vlm_triggers.append(f"held_color_verify@s{o.step}")
+        schema = {
+            "type": "object",
+            "properties": {
+                "color": {"type": "string", "enum": ["red", "orange", "yellow", "green", "cyan", "blue", "purple", "white", "black", "grey", "none"]},
+                "confidence": {"type": "string", "enum": ["high", "medium", "low"]},
+                "reason": {"type": "string"},
+            },
+            "required": ["color", "confidence", "reason"],
+            "additionalProperties": False,
+        }
+        prompt = (
+            "You are inspecting a robot's top-down wrist camera right after grasping a cube. "
+            "The grasped cube (if any) appears at the bottom-center directly between the two grey gripper fingers. "
+            "Lighting may be dim or color-tinted; use the grey robot fingers as a neutral color reference. "
+            "What is the true color of the cube held between the fingers? "
+            "Choose from: red, orange, yellow, green, cyan, blue, purple, white, black, grey, or none if no cube is held."
+        )
+        ok, ans, _ = _broker_json_call(prompt, schema, [("wrist.png", _rgb_to_png_bytes(o.wrist, scale=2))], self.log, effort="high", timeout=100, req_id="bf_held")
+        self.sheet.calls += 1
+        if ok and ans.get("color") and ans["color"] != "none":
+            return str(ans["color"])
+        return None
+
+    # ------------------------------------------------------------------ Stage construction
+    def _build_stage(self) -> Stage:
+        empty_w = Workspace(np.zeros(3), 0.0, 0.0)
+        tz = self._transit_z()
+
+        if self.state == "WAIT":
+            g = self._wait_pose()
+            self._last_goal = g.copy()
+            return Stage("wait", g, [0.03, 0.03, 0.03], empty_w,
+                         self._fresh_bumps(include_bin=True, include_button=True),
+                         prompt=self.instruction, gripper=1.0, transit_z=tz, floor_z=0.08)
+
+        if self.state == "APPROACH":
+            tr = self.get_active_track()
+            gvel = self.tracker.global_vel if self.belt.vel_ready else np.zeros(2)
+            if tr is not None:
+                p_now = tr.predict(self.tracker.last_step, gvel)
+                self.target_xy_frozen = p_now.copy()
+                self.target_z_top = float(tr.z_top)
+            else:
+                p_now = self.target_xy_frozen if self.target_xy_frozen is not None else np.zeros(2)
+            # Approach offset from failure counter (vary slightly after retries)
+            if self.is_moving_scene:
+                lead_steps = self._moving_lead_steps()
+                p_aim = self._safe_xy_clamp(p_now + gvel * lead_steps)
+                z_aim = self.target_z_top + 0.026
+            else:
+                key = f"color_{self.target_color}"
+                off_name = self.fc.next_approach(key, ["center", "shift_x", "shift_y"])
+                self._last_approach_name = off_name
+                dx = -0.006 if off_name == "shift_x" else 0.0
+                dy = 0.006 if off_name == "shift_y" else 0.0
+                p_aim = self._safe_xy_clamp(p_now + np.array([dx, dy]))
+                z_aim = self.target_z_top + 0.042
+            g = np.array([p_aim[0], p_aim[1], z_aim], dtype=float)
+            self._last_goal = g.copy()
+            return Stage(f"approach_{self.target_color}", g, [0.02, 0.02, 0.02], empty_w,
+                         self._fresh_bumps(exclude_tid=self.target_tid, include_bin=True, include_button=True,
+                                           include_cubes=not self.is_moving_scene, goal_xy=g[:2]),
+                         prompt=f"pick up the {self.target_color} cube", gripper=1.0,
+                         transit_z=tz, floor_z=self.target_z_top + 0.018)
+
+        if self.state == "GRASP":
+            tr = self.get_active_track()
+            gvel = self.tracker.global_vel if self.belt.vel_ready else np.zeros(2)
+            if tr is not None:
+                p_now = tr.predict(self.tracker.last_step, gvel)
+                self.target_xy_frozen = p_now.copy()
+                self.target_z_top = float(tr.z_top)
+            else:
+                p_now = self.target_xy_frozen if self.target_xy_frozen is not None else np.zeros(2)
+            if self.is_moving_scene:
+                lead_steps = self._moving_lead_steps()
+                p_aim = self._safe_xy_clamp(p_now + gvel * lead_steps)
+                w_rad = 0.072
+                z_wmax = self.target_z_top + 0.064
+            else:
+                p_aim = p_now.copy()
+                w_rad = 0.068
+                z_wmax = self.target_z_top + 0.085
+            g = np.array([p_aim[0], p_aim[1], self.target_z_top + 0.024], dtype=float)
+            self._last_goal = g.copy()
+            ws = Workspace(g.copy(), radius=w_rad, z_max=z_wmax, guard=0.55)
+            return Stage(f"grasp_{self.target_color}", g, [0.025, 0.025, 0.025], ws,
+                         self._fresh_bumps(exclude_tid=self.target_tid, include_bin=True, include_button=True,
+                                           include_cubes=False, goal_xy=g[:2]),
+                         prompt=f"pick up the {self.target_color} cube", gripper=1.0,
+                         transit_z=tz, floor_z=self.table_z + 0.012)
+
+        if self.state == "LIFT_VERIFY":
+            p_cur = self._last_goal
+            z_lift = max(0.155, self.target_z_top + 0.10)
+            g = np.array([p_cur[0], p_cur[1], z_lift], dtype=float)
+            return Stage("lift_verify", g, [0.03, 0.03, 0.02], empty_w,
+                         self._fresh_bumps(include_bin=False, include_button=True),
+                         prompt="put it into the bin", gripper=-1.0, transit_z=tz, floor_z=0.02)
+
+        if self.state == "TRANSPORT_BIN":
+            bxy = self.bin_xy if self.bin_xy is not None else np.array([0.0, -0.15])
+            g = np.array([bxy[0], bxy[1], self._drop_z()], dtype=float)
+            self._last_goal = g.copy()
+            return Stage("transport_bin", g, [0.015, 0.015, 0.02], empty_w,
+                         self._fresh_bumps(include_bin=False, include_button=True),
+                         prompt="put it into the bin", gripper=-1.0, transit_z=tz, floor_z=0.14)
+
+        if self.state == "DROP_BIN":
+            bxy = self.bin_xy if self.bin_xy is not None else np.array([0.0, -0.15])
+            g = np.array([bxy[0], bxy[1], self._drop_z()], dtype=float)
+            return Stage("drop_bin", g, [0.015, 0.015, 0.02], empty_w,
+                         self._fresh_bumps(include_bin=False, include_button=True),
+                         prompt="put it into the bin", gripper=1.0, transit_z=tz, floor_z=0.14)
+
+        if self.state == "REJECT_MOVE":
+            g = self._reject_pose()
+            self._last_goal = g.copy()
+            return Stage("reject_move", g, [0.03, 0.03, 0.03], empty_w,
+                         self._fresh_bumps(include_bin=True, include_button=True),
+                         prompt=self.instruction, gripper=-1.0, transit_z=tz, floor_z=0.12)
+
+        if self.state == "REJECT_DROP":
+            g = self._reject_pose()
+            return Stage("reject_drop", g, [0.03, 0.03, 0.03], empty_w,
+                         self._fresh_bumps(include_bin=True, include_button=True),
+                         prompt=self.instruction, gripper=1.0, transit_z=tz, floor_z=0.12)
+
+        if self.state == "BUTTON_APPROACH":
+            bxy = self.button_xy if self.button_xy is not None else np.array([-0.22, 0.0])
+            g = np.array([bxy[0], bxy[1], 0.135], dtype=float)
+            self._last_goal = g.copy()
+            return Stage("button_approach", g, [0.015, 0.015, 0.02], empty_w,
+                         self._fresh_bumps(include_bin=True, include_button=False),
+                         prompt="press the button", gripper=1.0, transit_z=max(0.18, tz), floor_z=0.10)
+
+        if self.state == "BUTTON_CLOSE":
+            bxy = self.button_xy if self.button_xy is not None else np.array([-0.22, 0.0])
+            g = np.array([bxy[0], bxy[1], 0.115], dtype=float)
+            return Stage("button_close", g, [0.015, 0.015, 0.02], empty_w, [],
+                         prompt="press the button", gripper=-1.0, transit_z=0.16, floor_z=0.08)
+
+        if self.state == "BUTTON_PRESS":
+            bxy = self.button_xy if self.button_xy is not None else np.array([-0.22, 0.0])
+            # Small bounded local offset on retry if button cap was narrowly missed
+            offsets = [(0.0, 0.0), (-0.012, 0.0), (0.012, 0.0), (0.0, 0.012), (0.0, -0.012)]
+            ox, oy = offsets[self._btn_press_attempts % len(offsets)]
+            z_press = self.table_z + (0.018 if self._btn_press_attempts > 0 else 0.022)
+            g = np.array([bxy[0] + ox, bxy[1] + oy, z_press], dtype=float)
+            return Stage("button_press", g, [0.01, 0.01, 0.015], empty_w, [],
+                         prompt="press the button", gripper=-1.0, transit_z=0.13,
+                         floor_z=max(0.010, self.table_z + 0.014))
+
+        # Fallback
+        return Stage("wait", self._wait_pose(), [0.03, 0.03, 0.03], empty_w, [], prompt=self.instruction, gripper=1.0)
+
+    # ------------------------------------------------------------------ runtime interface
+    def stage(self) -> Stage:
+        if self._stage_cache is None:
+            self._stage_cache = self._build_stage()
+        return self._stage_cache
+
+    def stage_changed(self) -> bool:
+        c, self._changed = self._changed, False
+        return c
+
+    def forced_plan(self, o) -> Optional[dict]:
+        if self._pending_forced is not None:
+            fp, self._pending_forced = self._pending_forced, None
+            return fp
+        if self.state == "DROP_BIN":
+            bxy = self.bin_xy if self.bin_xy is not None else o.p[:2]
+            z = self._drop_z()
+            pts = [np.array([bxy[0], bxy[1], z], dtype=float)] * 8
+            return {"name": "open_over_bin", "points": pts, "grippers": [1.0] * 8}
+        if self.state == "REJECT_DROP":
+            g = self._reject_pose()
+            pts = [g.copy()] * 10
+            return {"name": "open_over_reject", "points": pts, "grippers": [1.0] * 10}
+        if self.state == "BUTTON_CLOSE":
+            bxy = self.button_xy if self.button_xy is not None else o.p[:2]
+            pts = [np.array([bxy[0], bxy[1], 0.115], dtype=float)] * 8
+            return {"name": "close_above_button", "points": pts, "grippers": [-1.0] * 8}
+        # Channel-potential stages (non-grasp positioning, transport, and button press):
+        # Execute field.py's exact gradient-descent / bump-detour correction_path cleanly
+        # without letting pi0.5 stall outside W_k. Grasp closure in GRASP stays 100% with pi0.5!
+        if self.state in ("WAIT", "APPROACH", "LIFT_VERIFY", "TRANSPORT_BIN", "REJECT_MOVE", "BUTTON_APPROACH", "BUTTON_PRESS"):
+            if self.state == "APPROACH" and self.is_moving_scene:
+                self._stage_cache = None  # always compute fresh moving intercept
+                n_steps = 4
+                max_step = 0.014
+            elif self.state == "BUTTON_PRESS":
+                n_steps = 6
+                max_step = 0.010
+            else:
+                n_steps = 8
+                max_step = 0.014
+            st = self.stage()
+            pts, _ = correction_path(st, o.p, n_steps, max_step=max_step, budget=0.22)
+            grip = st.gripper if st.gripper is not None else o.cmd_gripper
+            return {"name": f"channel_{self.state.lower()}", "points": pts.tolist(), "grippers": [float(grip)] * len(pts)}
+        return None
 
     def gripper(self, o, cmd: float) -> float:
-        # Never override closing during active policy grasp near target!
-        if self.mode == "pick":
-            txy = self._current_target_xy(4.0 if self.tracker.is_moving else 0.0)
-            d_xy = float(np.linalg.norm(o.p[:2] - txy))
-            if d_xy > 0.055 or o.p[2] > self.target_top + 0.085:
-                return 1.0  # stay open while approaching
-            return cmd
-        if self.mode == "lift":
-            return -1.0  # keep closed while lifting held cube
-        if self.mode == "place_in_bin":
-            d_xy = float(np.linalg.norm(o.p[:2] - self.bin_xy))
-            if d_xy > 0.042 and self._open_over_bin_steps == 0:
-                return -1.0  # do not drop prematurely away from bin
-            return cmd
-        if self.mode == "press_button":
+        if self.state in ("WAIT", "APPROACH", "DROP_BIN", "REJECT_DROP", "BUTTON_APPROACH"):
+            return 1.0
+        if self.state in ("LIFT_VERIFY", "TRANSPORT_BIN", "REJECT_MOVE", "BUTTON_CLOSE", "BUTTON_PRESS"):
             return -1.0
+        # In GRASP: pi0.5 has full control of gripper closure!
         return cmd
 
-    def update(self, o) -> List[str]:
-        self._step = o.step
-        self._stage_step += 1
-        events: List[str] = []
+    def _perceive_step(self, o):
+        # Update cube detections every step on moving scenes (fast: ~15ms), or every 2 steps on static scenes
+        if self.is_moving_scene or (o.step % 2 == 0) or self.state in ("WAIT", "APPROACH"):
+            fr = pg.frame_from_obs(o, "front")
+            dets = bp.detect_cubes(fr, self.layout)
+            self.last_dets = dets
+            self.tracker.update(o.step, dets)
 
-        # Periodic perception scan
-        scan_period = 4 if self.belt is not None else 10
-        if self.mode in ("wait_ready", "pick") and (self._step - self._last_scan_step >= scan_period):
-            self.tracker.update(o, self._step, protected_tid=self.target_tid)
-            self._last_scan_step = self._step
+    def update(self, o) -> list[str]:
+        events: list[str] = []
+        # Step 1 fixture refresh: catches any post-reset fixture shift before first transport/press
+        if o.step == 1:
+            fr1 = pg.frame_from_obs(o, "front")
+            lay1 = bp.fit_scene_layout(fr1)
+            if lay1.bin_info is not None and (self.bin_xy is None or float(np.linalg.norm(lay1.bin_info.xy - self.bin_xy)) > 0.04):
+                self.bin_xy = lay1.bin_info.xy.copy()
+                self.bin_top = float(lay1.bin_info.top_z)
+                self.layout.bin_info = lay1.bin_info
+                events.append(f"refreshed_bin={self.bin_xy.round(3).tolist()}")
+            if lay1.button_info is not None and (self.button_xy is None or float(np.linalg.norm(lay1.button_info.xy - self.button_xy)) > 0.04):
+                self.button_xy = lay1.button_info.xy.copy()
+                self.button_top = float(lay1.button_info.top_z)
+                self.layout.button_info = lay1.button_info
+                events.append(f"refreshed_btn={self.button_xy.round(3).tolist()}")
 
-        # Run PremiseMonitor
-        self.monitor.update(o, self._step)
+        self._perceive_step(o)
 
-        # ---- State transitions from measured feedback ----
-        if self.mode == "wait_ready":
-            tr = self._pick_target_cube(o, self._step)
+        # Premise checks (never hold on button/transport; mainly monitors fixtures & target reachability)
+        if o.step % 10 == 0:
+            self.monitor.update(o, o.step)
+
+        in_state = o.step - self.state_enter_step
+
+        # ---------- WAIT ----------
+        if self.state == "WAIT":
+            if self.all_filled:
+                events.append(self._enter("BUTTON_APPROACH", o.step, "all_filled"))
+                return events
+            # On conveyor belt, wait briefly (up to 15 steps) once first cubes appear so velocity estimate stabilizes
+            if self.belt.present and not self.belt.vel_ready and o.step < 60:
+                if len(self.tracker.tracks) > 0 and in_state < 15:
+                    return events
+            tr = self._select_target(o)
             if tr is not None:
-                self._select_next_stage(o, self._step)
-                events.append(f"ready->pick:{self.target_colour}(t{self.target_tid})")
+                self.target_tid = tr.tid
+                self.target_color = self._effective_color(tr)
+                self.target_xy_frozen = tr.predict(o.step, self.tracker.global_vel if self.belt.vel_ready else None)
+                self.target_z_top = float(tr.z_top)
+                self.target_yaw = float(tr.best_yaw)
+                if self._orig_home_quat is not None:
+                    self.ctx.episode.home_quat = _quat_rot_z(self.target_yaw, self._orig_home_quat)
+                events.append(self._enter("APPROACH", o.step, f"target={self.target_color}#tid{tr.tid} yaw={np.rad2deg(self.target_yaw):+.0f}d"))
+                return events
+            # Deadlock rescue: if stuck waiting while cubes ARE visible, ask high-effort VLM!
+            wait_vlm_thr = 160 if self.belt.present else 75
+            if in_state >= wait_vlm_thr and len(self.tracker.tracks) >= 2 and not self._vlm_wait_checked:
+                self._vlm_verify_cubes_in_wait(o)
+                tr2 = self._select_target(o)
+                if tr2 is not None:
+                    self.target_tid = tr2.tid
+                    self.target_color = self._effective_color(tr2)
+                    self.target_xy_frozen = tr2.predict(o.step, self.tracker.global_vel if self.belt.vel_ready else None)
+                    self.target_z_top = float(tr2.z_top)
+                    events.append(self._enter("APPROACH", o.step, f"vlm_rescued={self.target_color}#tid{tr2.tid}"))
             return events
 
-        if self.mode == "pick":
-            if self._in_forced_steps > 0:
-                self._in_forced_steps -= 1
-            else:
-                self._policy_steps_in_pick += 1
-            txy = self._current_target_xy(2.0 if self.tracker.is_moving else 0.0)
-            d_xy = float(np.linalg.norm(o.p[:2] - txy))
+        # ---------- APPROACH ----------
+        if self.state == "APPROACH":
+            tr = self.get_active_track()
+            if tr is None or tr.missed > 10:
+                events.append(self._enter("WAIT", o.step, "target_lost_in_approach"))
+                return events
+            gvel = self.tracker.global_vel if self.belt.vel_ready else np.zeros(2)
+            p_now = tr.predict(o.step, gvel)
+            self.target_xy_frozen = p_now.copy()
+            self.target_z_top = float(tr.z_top)
+            self.target_yaw = float(tr.best_yaw)
+            if self._orig_home_quat is not None:
+                self.ctx.episode.home_quat = _quat_rot_z(self.target_yaw, self._orig_home_quat)
 
-            # 1. Detect policy grasp (holding a 4cm cube -> finger stabilized in [0.010, 0.030] at grasp height)
-            f_stable = abs(o.finger - self._prev_finger) < 0.0032
-            self._prev_finger = o.finger
-            at_grasp_z = o.p[2] <= self.target_top + 0.022
-            if o.cmd_gripper < 0 and 0.010 <= o.finger <= 0.030 and at_grasp_z and f_stable:
-                self._grasp_hold_steps += 1
-                self._empty_close_steps = 0
-                if self._grasp_hold_steps >= 3:
+            if self.is_moving_scene and self.track_exit_steps(tr, o.step) < 12.0:
+                events.append(self._enter("WAIT", o.step, "target_exiting_belt"))
+                return events
+
+            lead = self._moving_lead_steps() if self.is_moving_scene else 0.0
+            p_aim = self._safe_xy_clamp(p_now + gvel * lead)
+            dx_e = abs(float(o.p[0] - p_aim[0]))
+            dy_e = abs(float(o.p[1] - p_aim[1]))
+            d_xy = float(np.linalg.norm(o.p[:2] - p_aim))
+            z_lo = self.target_z_top + 0.018
+            z_hi = self.target_z_top + (0.036 if self.is_moving_scene else 0.068)
+            yaw_ok = (_mod90_err_rad(float(o.rpy[2]), self.target_yaw) < np.deg2rad(14.0)) or (in_state >= 28)
+
+            aligned = (dx_e < 0.011 and dy_e < 0.013) if self.is_moving_scene else (d_xy < 0.018)
+            if aligned and z_lo <= o.p[2] <= z_hi and yaw_ok:
+                self._prev_z = float(o.p[2])
+                events.append(self._enter("GRASP", o.step, f"aligned dx={dx_e:.3f} dy={dy_e:.3f} z={o.p[2]:.3f} yaw={np.rad2deg(self.target_yaw):+.0f}d"))
+                return events
+
+            if in_state > 105:
+                if self.target_tid is not None:
+                    self.fc.fail(f"track_{self.target_tid}", approach="approach", why="approach_timeout")
+                events.append(self._enter("WAIT", o.step, "approach_timeout"))
+            return events
+
+        # ---------- GRASP (pi0.5 controls closure inside W_k!) ----------
+        if self.state == "GRASP":
+            # 1. Check measured grasp closure (cube held = finger in [0.012, 0.025] while cmd < 0)
+            if o.cmd_gripper < 0 and 0.012 <= o.finger <= 0.025:
+                self._grasp_hold_count += 1
+                self._empty_close_count = 0
+                if self._grasp_hold_count >= 3:
+                    self._last_goal = o.p.copy()
+                    events.append(self._enter("LIFT_VERIFY", o.step, f"grasped w={o.finger:.4f}"))
+                    return events
+            elif o.cmd_gripper < 0 and o.finger < 0.009:
+                self._empty_close_count += 1
+                self._grasp_hold_count = 0
+                if self._empty_close_count >= 5:
+                    self._empty_closes += 1
+                    self.fc.fail(f"color_{self.target_color}", approach=self._last_approach_name, why="empty_close")
                     if self.target_tid is not None:
-                        self.tracker.tracks.pop(self.target_tid, None)
-                    self.mode = "lift"
-                    self._stage_step = 0
-                    self._hover_steps = 0
-                    self._changed = True
-                    events.append(f"grasped:{self.target_colour}(f={o.finger:.3f},z={o.p[2]:.3f})")
-                    return events
-            elif o.cmd_gripper < 0 and o.finger < 0.008:
-                # Gripper closed completely empty -> grasp miss!
-                self._empty_close_steps += 1
-                self._grasp_hold_steps = 0
-                if self._empty_close_steps >= 4:
-                    tkey = f"t{self.target_tid}"
-                    act = self.fc.fail(tkey, approach="policy_grasp", why=f"closed_empty(f={o.finger:.3f})")
-                    events.append(f"grasp_miss:{tkey}:{act}")
-                    self.tracker.update(o, self._step, protected_tid=self.target_tid)
-                    self._last_scan_step = self._step
-                    self._select_next_stage(o, self._step)
-                    return events
-            elif o.cmd_gripper < 0 and o.finger >= 0.035 and o.p[2] < self.target_top + 0.030:
-                self._jam_steps += 1
-                self._grasp_hold_steps = 0
-                self._empty_close_steps = 0
-                if self._jam_steps >= 5:
-                    self._jam_steps = 0
-                    tkey = f"t{self.target_tid}"
-                    act = self.fc.fail(tkey, approach="finger_jammed", why=f"blocked_open(f={o.finger:.3f},z={o.p[2]:.3f})")
-                    self._retreat_unstick = 1
-                    self.tracker.update(o, self._step, protected_tid=self.target_tid)
-                    self._last_scan_step = self._step
-                    self._select_next_stage(o, self._step)
-                    events.append(f"finger_jammed:{tkey}:{act}")
+                        self.fc.fail(f"track_{self.target_tid}", approach=self._last_approach_name, why="empty_close")
+                    # Open & lift slightly before re-approaching
+                    p_up = np.array([o.p[0], o.p[1], max(o.p[2] + 0.08, self.target_z_top + 0.08)], dtype=float)
+                    pts = [o.p + (p_up - o.p) * (i / 8.0) for i in range(1, 9)]
+                    self._pending_forced = {"name": "recover_open_lift", "points": pts, "grippers": [1.0] * 8}
+                    events.append(self._enter("WAIT", o.step, f"empty_close w={o.finger:.4f}"))
                     return events
             else:
-                self._grasp_hold_steps = 0
-                self._empty_close_steps = 0
-                self._jam_steps = 0
+                self._grasp_hold_count = 0
+                self._empty_close_count = 0
 
-            # 2. Track hover / lag over target
-            if self._low_pregrasp_steps > 0:
-                self._low_pregrasp_steps -= 1
-            if self._pregrasp_cooldown > 0:
-                self._pregrasp_cooldown -= 1
-            elif d_xy < 0.060 and o.p[2] > self.target_top + 0.010 and o.finger > 0.030:
+            # 2. Track target & check hover / exit timeout (NEVER interrupt pi0.5 mid-chunk!)
+            tr = self.get_active_track()
+            gvel = self.tracker.global_vel if self.belt.vel_ready else np.zeros(2)
+            if tr is not None:
+                p_now = tr.predict(o.step, gvel)
+                self.target_xy_frozen = p_now.copy()
+                self.target_z_top = float(tr.z_top)
+                if self.is_moving_scene and self.track_exit_steps(tr, o.step) < 8.0 and o.finger > 0.030:
+                    events.append(self._enter("WAIT", o.step, "target_exited_during_grasp"))
+                    return events
+                # Refresh stage cache silently (WITHOUT setting _changed=True) so next chunk query gets fresh W_k!
+                if self.is_moving_scene and o.finger > 0.032:
+                    self._stage_cache = None
+
+            # Hover & missed-descent detection: NEVER interrupt pi0.5 while it is actively descending!
+            self._grasp_min_z = min(self._grasp_min_z, float(o.p[2]))
+            dz = float(o.p[2]) - self._prev_z
+            self._prev_z = float(o.p[2])
+            if (self.is_moving_scene and self._grasp_min_z < self.target_z_top - 0.005
+                    and o.p[2] > self.target_z_top + 0.022 and o.finger > 0.032):
+                self.fc.fail(f"color_{self.target_color}", approach=self._last_approach_name, why="missed_descent")
+                if self.target_tid is not None:
+                    self.fc.fail(f"track_{self.target_tid}", approach=self._last_approach_name, why="missed_descent")
+                events.append(self._enter("WAIT", o.step, "missed_descent_reapproach"))
+                return events
+            actively_descending = dz < -0.0020
+            if o.finger > 0.032 and (not actively_descending) and (o.p[2] > self.target_z_top + 0.025):
                 self._hover_steps += 1
-            elif d_xy > 0.09:
-                self._hover_steps = max(0, self._hover_steps - 1)
-
-            # 3. Conveyor moving cube: only interrupt policy chunk if hovering HIGH without closing and cube drifted
-            if (self.tracker.is_moving and self._in_forced_steps == 0 and self._policy_steps_in_pick >= 8
-                    and o.p[2] > self.target_top + 0.018 and o.finger > 0.032 and o.cmd_gripper > 0 and d_xy > 0.038):
-                self._policy_steps_in_pick = 0
-                self._changed = True
-                events.append(f"retrack_moving(d={d_xy:.3f})")
-                return events
-
-            if self._conv_rejects > 0 and self._changed:
-                events.append(f"conv_reject_nudge({self._conv_rejects})")
-                return events
-
-            # 4. Stage timeout on one cube -> unstick & re-select (never interrupt an active low grasp unless hard-capped)
-            pto_lim = 75 if self.tracker.is_moving else 95
-            actively_grasping = (o.p[2] < self.target_top + 0.040 or o.cmd_gripper < 0) and self._stage_step < pto_lim + 24
-            if self._stage_step >= pto_lim and not actively_grasping:
-                tkey = f"t{self.target_tid}"
-                self.fc.fail(tkey, approach="pick_timeout", why=f"stage_step={self._stage_step}")
-                if o.p[2] < self.target_top + 0.045:
-                    self._retreat_unstick = 1
-                self.tracker.update(o, self._step, protected_tid=self.target_tid)
-                self._last_scan_step = self._step
-                self._select_next_stage(o, self._step)
-                events.append(f"pick_timeout:{tkey}")
-            return events
-
-        if self.mode == "lift":
-            # Lost grip while lifting?
-            if o.finger < 0.008 or o.finger > 0.033:
-                self._empty_close_steps += 1
-                if self._empty_close_steps >= 3:
-                    self._dropped_early_count += 1
-                    self.tracker.update(o, self._step, protected_tid=self.target_tid)
-                    self._last_scan_step = self._step
-                    self._select_next_stage(o, self._step)
-                    events.append("lift_slip->pick")
-                    return events
             else:
-                self._empty_close_steps = 0
+                self._hover_steps = 0
 
-            # Lifted well above evaluator pickup threshold (and table) -> verify held colour via wrist camera!
-            lift_thresh = self.base_z + 0.125
-            if o.p[2] >= lift_thresh:
-                hcol, confident = self._verify_held_cube(o)
-                self.held_colour = hcol if confident else (hcol if (hcol in self.remaining()) else self.target_colour)
-                self.held_verified = confident
-                rem = self.remaining()
-                if (not confident) or (hcol is not None and rem.get(hcol, 0) > 0):
-                    self.mode = "place_in_bin"
-                    self._stage_step = 0
-                    self._hover_steps = 0
-                    self._open_over_bin_steps = 0
-                    self._changed = True
-                    events.append(f"lifted_ok:{hcol}(conf={confident})->place_in_bin")
+            # Fast abort if pi0.5 repeatedly tries to bail upward on a moving belt cube
+            if self.is_moving_scene and self._upward_rejects >= 2 and o.finger > 0.032:
+                if self.target_tid is not None:
+                    self.fc.fail(f"track_{self.target_tid}", approach=self._last_approach_name, why="upward_bailout")
+                events.append(self._enter("WAIT", o.step, "upward_bailout_reselect"))
+                return events
+
+            hover_lim = 20 if self.is_moving_scene else 30
+            if self._hover_steps >= hover_lim and self._hover_rescues < 2:
+                self._hover_steps = 0
+                self._hover_rescues += 1
+                p_now = self.target_xy_frozen if self.target_xy_frozen is not None else o.p[:2]
+                p_pre = self._safe_xy_clamp(p_now + gvel * (self._moving_lead_steps() if self.is_moving_scene else 0.0))
+                if self.is_moving_scene:
+                    z_pre = self.target_z_top + 0.026
                 else:
-                    # WRONG colour grasped! Discard safely away from bin!
-                    self._wrong_grasp_count += 1
-                    self.mode = "discard_wrong"
-                    self._stage_step = 0
-                    self._wait_after_discard = 0
-                    self._changed = True
-                    events.append(f"wrong_cube:{hcol}(need={list(rem.keys())})->discard_wrong")
+                    # Alternate slightly higher clear wrist view vs close pre-grasp + tiny jitter
+                    z_pre = self.target_z_top + (0.055 if self._hover_rescues == 1 else 0.028)
+                    if self._hover_rescues == 2:
+                        p_pre = p_pre + np.array([0.006, -0.006])
+                pts = [o.p + (np.array([p_pre[0], p_pre[1], z_pre]) - o.p) * (i / 6.0) for i in range(1, 7)]
+                # Strictly open-gripper pre-position (never closes!)
+                self._pending_forced = {"name": "open_preposition_hover_rescue", "points": pts, "grippers": [1.0] * 6}
+                self._stage_cache = None
+                self._changed = True
+                events.append(f"hover_rescue#{self._hover_rescues} open_prepos z={z_pre:.3f}")
                 return events
+
+            grasp_timeout = 55 if self.is_moving_scene else 85
+            if in_state > grasp_timeout:
+                self.fc.fail(f"color_{self.target_color}", approach=self._last_approach_name, why="grasp_timeout")
+                if self.target_tid is not None:
+                    self.fc.fail(f"track_{self.target_tid}", approach=self._last_approach_name, why="grasp_timeout")
+                events.append(self._enter("WAIT", o.step, "grasp_timeout"))
             return events
 
-        if self.mode == "place_in_bin":
-            d_xy = float(np.linalg.norm(o.p[:2] - self.bin_xy))
-            if d_xy <= 0.055 and o.finger > 0.030:
-                self._open_over_bin_steps += 1
-                if self._open_over_bin_steps >= 6:
-                    col = self.held_colour or self.target_colour
-                    if col in self.delivered:
-                        self.delivered[col] += 1
-                    events.append(f"delivered:{col}({self.delivered}/{self.req})")
-                    self.held_colour = None
-                    self._open_over_bin_steps = 0
-                    self.tracker.update(o, self._step, protected_tid=self.target_tid)
-                    self._last_scan_step = self._step
-                    self._select_next_stage(o, self._step)
-                    return events
-            elif d_xy > 0.075 and (o.finger < 0.008 or o.finger > 0.034):
-                # Slipped/dropped far from bin -> do NOT count!
-                self._empty_close_steps += 1
-                if self._empty_close_steps >= 3:
-                    self._dropped_early_count += 1
-                    self.held_colour = None
-                    self.tracker.update(o, self._step, protected_tid=self.target_tid)
-                    self._last_scan_step = self._step
-                    self._select_next_stage(o, self._step)
-                    events.append("dropped_early_away_from_bin->pick")
+        # ---------- LIFT_VERIFY (held-cube wrong-color safeguard!) ----------
+        if self.state == "LIFT_VERIFY":
+            # Monitor for slip/drop during lift
+            if o.finger < 0.010 or o.finger > 0.028:
+                self._slip_count += 1
+                if self._slip_count >= 3:
+                    self._slips += 1
+                    events.append(self._enter("WAIT", o.step, f"slipped_during_lift w={o.finger:.4f}"))
                     return events
             else:
-                self._empty_close_steps = 0
-                if d_xy <= 0.050 or self._stage_step >= 20:
-                    self._hover_steps += 1
+                self._slip_count = 0
+
+            # Sample wrist held-cube color once clearly above belt/table
+            if o.p[2] >= self.target_z_top + 0.055:
+                cname, margin, sfrac, _ = bp.classify_held_cube_wrist(o.wrist, self.layout.wb_gain)
+                self._held_wrist_votes.append((cname, margin, sfrac))
+
+            z_lift_done = max(0.145, self.target_z_top + 0.090)
+            if (o.p[2] >= z_lift_done and len(self._held_wrist_votes) >= 3) or in_state >= 18:
+                # Decide held color from wrist votes
+                rem = self.remaining
+                valid_votes = [v for v in self._held_wrist_votes if v[0] != "unknown" and v[2] >= 0.12]
+                if valid_votes:
+                    # Majority vote
+                    counts_v: dict[str, int] = {}
+                    for c, _, _ in valid_votes:
+                        counts_v[c] = counts_v.get(c, 0) + 1
+                    held_c = max(counts_v.items(), key=lambda kv: kv[1])[0]
+                    med_margin = float(np.median([v[1] for v in valid_votes if v[0] == held_c]))
+                else:
+                    held_c, med_margin = "unknown", 0.0
+
+                # If color is uncertain or disagrees under tinted light, ask high-effort VLM on wrist frame!
+                need_vlm = (
+                    (held_c == "unknown" and (self.is_moving_scene or len(self.target_counts) > 1))
+                    or (held_c != "unknown" and med_margin < 9.0)
+                    or (held_c != self.target_color and self.layout.tint_strength > 0.18)
+                )
+                if need_vlm and self.vlm_on:
+                    vlm_c = self._vlm_verify_held_cube(o)
+                    if vlm_c is not None:
+                        held_c = vlm_c
+                        med_margin = 20.0
+
+                # Fallback if wrist couldn't see color (e.g. off-center grasp): trust target_color
+                if held_c == "unknown":
+                    held_c = self.target_color or next((c for c, n in rem.items() if n > 0), "red")
+
+                if rem.get(held_c, 0) > 0:
+                    self.held_color = held_c
+                    events.append(self._enter("TRANSPORT_BIN", o.step, f"verified_held={held_c} (margin={med_margin:.1f})"))
+                else:
+                    # WRONG COLOR CAUGHT! Discard safely instead of poisoning the bin!
+                    self._reject_drops += 1
+                    self.held_color = held_c
+                    events.append(self._enter("REJECT_MOVE", o.step, f"WRONG_COLOR_CAUGHT={held_c} (wanted={self.target_color})"))
             return events
 
-        if self.mode == "discard_wrong":
-            if self._wait_after_discard > 0 and o.p[2] >= 0.175 and o.finger > 0.030:
-                self.held_colour = None
-                self.tracker.update(o, self._step, protected_tid=self.target_tid)
-                self._last_scan_step = self._step
-                self._select_next_stage(o, self._step)
-                events.append("discard_done->pick")
-            elif self._stage_step > 65:
-                self.held_colour = None
-                self.tracker.update(o, self._step, protected_tid=self.target_tid)
-                self._last_scan_step = self._step
-                self._select_next_stage(o, self._step)
-                events.append("discard_timeout->pick")
+        # ---------- REJECT_MOVE & REJECT_DROP ----------
+        if self.state == "REJECT_MOVE":
+            if o.finger < 0.010 or o.finger > 0.028:
+                self._slip_count += 1
+                if self._slip_count >= 4:
+                    events.append(self._enter("WAIT", o.step, "wrong_cube_dropped_enroute"))
+                    return events
+            g = self._reject_pose()
+            if float(np.linalg.norm(o.p[:2] - g[:2])) < 0.035 or in_state > 65:
+                events.append(self._enter("REJECT_DROP", o.step, "at_reject_zone"))
             return events
 
-        if self.mode == "press_button":
-            # If we pressed and didn't terminate after 30 steps, re-localize button
-            if self._stage_step > 0 and self._stage_step % 45 == 0 and o.p[2] > 0.10:
-                fx = detect_fixtures(pg.frame_from_obs(o, "front"), sheet=(self.sheet if self._press_attempts >= 2 else None), log=self.log)
-                if not fx["uncertain"]:
-                    self.button_xy = fx["button_xy"]
-                    self.button_top = fx["button_top"]
-                    events.append(f"relocalized_button:{self.button_xy.round(3).tolist()}")
+        if self.state == "REJECT_DROP":
+            if o.finger >= 0.034 or in_state >= 12:
+                self.held_color = None
+                events.append(self._enter("WAIT", o.step, "rejected_wrong_cube"))
+            return events
+
+        # ---------- TRANSPORT_BIN ----------
+        if self.state == "TRANSPORT_BIN":
+            bxy = self.bin_xy if self.bin_xy is not None else np.array([0.0, -0.15])
+            d_bin = float(np.linalg.norm(o.p[:2] - bxy))
+            # Check mid-air slip before reaching bin
+            if o.finger < 0.010 or o.finger > 0.028:
+                self._slip_count += 1
+                if self._slip_count >= 3 and d_bin > 0.045:
+                    self._slips += 1
+                    self.held_color = None
+                    events.append(self._enter("WAIT", o.step, f"dropped_before_bin d={d_bin:.3f}"))
+                    return events
+            else:
+                self._slip_count = 0
+
+            if d_bin < 0.014 and abs(o.p[2] - self._drop_z()) < 0.030:
+                events.append(self._enter("DROP_BIN", o.step, f"over_bin d={d_bin:.3f}"))
+            elif in_state > 90:
+                if d_bin < 0.035:
+                    events.append(self._enter("DROP_BIN", o.step, f"over_bin_timeout d={d_bin:.3f}"))
+                else:
+                    events.append(self._enter("WAIT", o.step, "transport_timeout"))
+            return events
+
+        # ---------- DROP_BIN ----------
+        if self.state == "DROP_BIN":
+            self._drop_hold_steps += 1
+            # Once gripper opened and cube fell, refine bin XY with wrist camera for future drops!
+            if self._drop_hold_steps == 5 and (not self.bin_wrist_refined) and self.bin_xy is not None:
+                if o.wrist_depth is not None and o.wrist_extrinsic is not None:
+                    fr_w = pg.frame_from_obs(o, "wrist")
+                    ref = bp.refine_fixture_wrist(fr_w, "bin", self.bin_xy, self.table_z)
+                    if ref is not None:
+                        shift = float(np.linalg.norm(ref - self.bin_xy))
+                        self.bin_xy = ref
+                        self.bin_wrist_refined = True
+                        events.append(f"wrist_refined_bin shift={shift*1000:.1f}mm")
+
+            if self._drop_hold_steps >= 7 and o.finger >= 0.034:
+                c = self.held_color or self.target_color
+                if c in self.in_bin:
+                    self.in_bin[c] += 1
+                self.held_color = None
+                self._vlm_wait_checked = False
+                prog = f"in_bin={self.in_bin}/{self.target_counts}"
+                if self.all_filled:
+                    events.append(self._enter("BUTTON_APPROACH", o.step, f"filled! {prog}"))
+                else:
+                    events.append(self._enter("WAIT", o.step, f"dropped {c} {prog}"))
+            return events
+
+        # ---------- BUTTON_APPROACH ----------
+        if self.state == "BUTTON_APPROACH":
+            bxy = self.button_xy if self.button_xy is not None else np.array([-0.22, 0.0])
+            d_btn = float(np.linalg.norm(o.p[:2] - bxy))
+            if d_btn < 0.035 and o.p[2] < 0.19 and (not self.button_wrist_refined):
+                if o.wrist_depth is not None and o.wrist_extrinsic is not None:
+                    fr_w = pg.frame_from_obs(o, "wrist")
+                    ref = bp.refine_fixture_wrist(fr_w, "button", bxy, self.table_z)
+                    if ref is not None:
+                        shift = float(np.linalg.norm(ref - bxy))
+                        self.button_xy = ref
+                        self.button_wrist_refined = True
+                        self._stage_cache = None
+                        self._changed = True
+                        events.append(f"wrist_refined_button shift={shift*1000:.1f}mm")
+                        return events
+            if d_btn < 0.018 and o.p[2] < 0.16:
+                events.append(self._enter("BUTTON_CLOSE", o.step, f"aligned_button d={d_btn:.3f}"))
+            elif in_state > 85:
+                events.append(self._enter("BUTTON_CLOSE", o.step, f"button_approach_timeout d={d_btn:.3f}"))
+            return events
+
+        # ---------- BUTTON_CLOSE ----------
+        if self.state == "BUTTON_CLOSE":
+            self._btn_close_steps += 1
+            if (o.finger < 0.008 and self._btn_close_steps >= 4) or self._btn_close_steps >= 10:
+                events.append(self._enter("BUTTON_PRESS", o.step, f"closed_for_press w={o.finger:.4f}"))
+            return events
+
+        # ---------- BUTTON_PRESS ----------
+        if self.state == "BUTTON_PRESS":
+            # If wrist refinement hasn't succeeded yet, try again during lift/descent window
+            if (not self.button_wrist_refined) and 0.095 <= o.p[2] <= 0.165 and self.button_xy is not None:
+                if o.wrist_depth is not None and o.wrist_extrinsic is not None:
+                    fr_w = pg.frame_from_obs(o, "wrist")
+                    ref = bp.refine_fixture_wrist(fr_w, "button", self.button_xy, self.table_z)
+                    if ref is not None:
+                        shift = float(np.linalg.norm(ref - self.button_xy))
+                        self.button_xy = ref
+                        self.button_wrist_refined = True
+                        self._stage_cache = None
+                        self._changed = True
+                        events.append(f"wrist_refined_button_retry shift={shift*1000:.1f}mm")
+            if o.p[2] <= self.table_z + 0.036:
+                self._btn_low_steps += 1
+                # If descended all the way without simulator terminating, cap was slightly missed -> local search retry
+                if self._btn_low_steps >= 10 and self._btn_press_attempts < 4:
+                    self._btn_press_attempts += 1
+                    p_up = np.array([o.p[0], o.p[1], 0.11], dtype=float)
+                    pts = [o.p + (p_up - o.p) * (i / 6.0) for i in range(1, 7)]
+                    self._pending_forced = {"name": "button_miss_lift", "points": pts, "grippers": [-1.0] * 6}
+                    self._btn_low_steps = 0
+                    self._stage_cache = None
+                    self._changed = True
+                    events.append(f"button_press_retry#{self._btn_press_attempts}")
             return events
 
         return events
 
     def ledger(self) -> dict:
         return {
-            "required": dict(self.req),
-            "delivered": dict(self.delivered),
-            "conveyor_mode": self.belt is not None,
-            "v_belt": np.round(self.tracker.v_belt, 5).tolist(),
-            "bin_xy": np.round(self.bin_xy, 4).tolist(),
-            "button_xy": np.round(self.button_xy, 4).tolist(),
-            "fixtures_uncertain": self.fixtures_uncertain,
-            "wrong_grasps_discarded": self._wrong_grasp_count,
-            "early_drops": self._dropped_early_count,
-            "pregrasp_descents": self._pregrasp_descents,
-            "transport_assists": self._transport_assists,
-            "button_assists": self._button_assists,
-            "model_triggers": dict(self._model_triggers),
-            "answer_sheet": self.sheet.stats() if self.sheet is not None else {},
-            "failures": self.fc.summary(),
-            "ladder": self.ladder.counts(),
+            "target_counts": self.target_counts,
+            "in_bin": self.in_bin,
+            "belt": {
+                "present": self.belt.present,
+                "z_surface": round(self.belt.z_surface, 4),
+                "vel_m_step": [round(self.belt.vx, 5), round(self.belt.vy, 5)],
+                "vel_ready": self.belt.vel_ready,
+            },
+            "bin_xy": self.bin_xy.round(4).tolist() if self.bin_xy is not None else None,
+            "button_xy": self.button_xy.round(4).tolist() if self.button_xy is not None else None,
+            "bin_wrist_refined": self.bin_wrist_refined,
+            "button_wrist_refined": self.button_wrist_refined,
+            "wb_gain": self.layout.wb_gain.round(3).tolist(),
+            "tint_strength": round(self.layout.tint_strength, 3),
+            "final_state": self.state,
+            "reject_drops": self._reject_drops,
+            "slips": self._slips,
+            "empty_closes": self._empty_closes,
+            "vlm_triggers": self._vlm_triggers,
+            "answer_sheet": self.sheet.stats(),
+            "retries": self.fc.summary(),
+            "fallbacks": self.ladder.counts(),
             "premises": self.monitor.ledger(),
         }
 
 
-def build_plus(ctx) -> BinFillField:
-    """Build the BinFill Compass2 task field from step-0 observation and instruction."""
-    variant = os.environ.get("COMPASS_BF_VARIANT") or os.environ.get("COMPASS_VPO_VARIANT") or "plus"
+# ---------------------------------------------------------------------- build_plus
+def _vlm_parse_instruction(instruction: str, front_rgb: np.ndarray, log) -> tuple[dict[str, int], list[str]]:
+    schema = {
+        "type": "object",
+        "properties": {
+            "items": {
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "color": {"type": "string", "enum": ["red", "orange", "yellow", "green", "cyan", "blue", "purple", "white", "black", "grey"]},
+                        "count": {"type": "integer"},
+                    },
+                    "required": ["color", "count"],
+                    "additionalProperties": False,
+                },
+            },
+            "reason": {"type": "string"},
+        },
+        "required": ["items", "reason"],
+        "additionalProperties": False,
+    }
+    prompt = (
+        f"Parse this robot BinFill instruction into exact color counts to put into the bin:\n"
+        f"Instruction: {instruction!r}\n"
+        f"Return JSON with items=[{{color, count}}, ...] in the order mentioned."
+    )
+    ok, ans, _ = _broker_json_call(prompt, schema, [("front.png", _rgb_to_png_bytes(front_rgb, scale=2))], log, effort="high", timeout=90, req_id="bf_parse")
+    if not ok:
+        return {}, []
+    counts, order = {}, []
+    for it in ans.get("items", []):
+        c = bp.COLOR_ALIASES.get(str(it.get("color", "")).lower(), str(it.get("color", "")).lower())
+        n = int(it.get("count", 0))
+        if c and n > 0:
+            counts[c] = counts.get(c, 0) + n
+            if c not in order:
+                order.append(c)
+    return counts, order
+
+
+def _vlm_verify_fixtures(sheet: asr.AnswerSheet, fr0: pg.Frame, layout: bp.SceneLayout, log) -> bp.SceneLayout:
+    """Use high-effort VLM AnswerSheet to resolve missing or ambiguous bin/button at reset."""
+    sc = pg.detect(fr0, white_balance=False)
+    cands = [ob for ob in sc.objects if float(ob.area * 1e4) < 300.0]
+    if not cands:
+        return layout
+    need_bin = layout.bin_info is None or "bin_ambiguous" in layout.warnings or "bin_button_too_close" in layout.warnings
+    need_btn = layout.button_info is None or "button_ambiguous" in layout.warnings or "bin_button_too_close" in layout.warnings
+    if need_bin:
+        q = "Which numbered object is the hollow square BIN (box with a dark square hole to drop cubes into)? Return its single ID."
+        ans = sheet.ask(q, candidates=cands, current=fr0.rgb, keys=[], hint="", n_answers=1, blends=0, crops=0)
+        if ans.ok and ans.ids:
+            ob = next((o for o in cands if o.id == ans.ids[0]), None)
+            if ob is not None:
+                layout.bin_info = bp.FixtureInfo("bin", np.asarray(ob.xy, dtype=float), float(ob.top),
+                                                 float(ob.area * 1e4), 0.02, 10.0, 2.0, list(ob.bbox))
+                if log:
+                    log(f"VLM resolved bin -> id={ob.id} xy={ob.xy.round(3).tolist()}")
+    if need_btn:
+        q = "Which numbered object is the push BUTTON (small square base with a raised round cap to press to stop)? Return its single ID."
+        ans = sheet.ask(q, candidates=cands, current=fr0.rgb, keys=[], hint="", n_answers=1, blends=0, crops=0)
+        if ans.ok and ans.ids:
+            ob = next((o for o in cands if o.id == ans.ids[0]), None)
+            if ob is not None:
+                layout.button_info = bp.FixtureInfo("button", np.asarray(ob.xy, dtype=float), float(ob.top),
+                                                    float(ob.area * 1e4), -0.015, 140.0, 2.0, list(ob.bbox))
+                if log:
+                    log(f"VLM resolved button -> id={ob.id} xy={ob.xy.round(3).tolist()}")
+    return layout
+
+
+def build_plus(ctx):
+    """Build the BinFill task field from the reset observation packet and task instruction."""
+    variant = os.environ.get("COMPASS_VARIANT", "").strip().lower()
+    if variant == "policy":
+        ctx.log("COMPASS_VARIANT=policy -> returning None for bare pi0.5 baseline")
+        return None
+
+    vlm_on = _vlm_enabled(ctx)
     sheet = asr.AnswerSheet(
+        broker=os.environ.get("COMPASS_LLM_BROKER") if vlm_on else "",
+        model=os.environ.get("COMPILE_MODEL", "gpt-6.1-sol"),
+        effort="high",
         max_calls=int(ctx.opts.get("max_model_calls", 6)),
-        max_seconds=260,
-        timeout=100,
+        max_seconds=420,
+        timeout=110,
         retries=0,
         cache_dir=ctx.out / "looks",
         log=ctx.log,
     )
-    req = parse_instruction(ctx.instruction)
-    if not req:
-        ctx.log(f"binfill: could not parse counts from instruction {ctx.instruction!r}; defaulting to 1 red")
-        req = {"red": 1}
-    o0 = ctx.episode.obs
-    fr0 = pg.frame_from_obs(o0, "front")
-    fx = detect_fixtures(fr0, sheet=sheet, log=ctx.log)
-    ctx.log(
-        f"binfill init: req={req} belt={fx['belt'] is not None} "
-        f"bin={np.round(fx['bin_xy'], 3).tolist()}(top={fx['bin_top']:.3f},sc={fx['bin_score']:.2f}) "
-        f"btn={np.round(fx['button_xy'], 3).tolist()}(top={fx['button_top']:.3f},sc={fx['btn_score']:.2f}) "
-        f"uncertain={fx['uncertain']} model_used={fx['model_used']}"
+
+    # 1. Parse instruction
+    counts, order, ok_parse = bp.parse_binfill_instruction(ctx.instruction)
+    if not ok_parse and vlm_on:
+        ctx.log(f"Rule parser uncertain for instruction {ctx.instruction!r}; invoking high-effort VLM")
+        counts, order = _vlm_parse_instruction(ctx.instruction, ctx.reset["obs"]["front_rgb"], ctx.log)
+    if not counts:
+        ctx.log("Could not parse target counts; degrading to bare policy")
+        return None
+
+    # 2. Fit reset scene layout from front RGB-D
+    fr0 = pg.frame_from_obs(ctx.episode.obs, "front")
+    layout = bp.fit_scene_layout(fr0)
+    ev = ec.Evidence(
+        layout,
+        (layout.bin_info is not None, ["bin_not_found"] if layout.bin_info is None else []),
+        (layout.button_info is not None, ["button_not_found"] if layout.button_info is None else []),
+        (len(layout.warnings) == 0, list(layout.warnings)),
     )
-    return BinFillField(ctx, req=req, fixtures=fx, sheet=sheet, variant=variant)
+    if ev.uncertain and vlm_on:
+        ctx.log(f"Reset fixture self-check uncertain ({ev.reasons}); invoking high-effort VLM")
+        layout = _vlm_verify_fixtures(sheet, fr0, layout, ctx.log)
+
+    init_dets = bp.detect_cubes(fr0, layout)
+    ctx.log(
+        f"BinFill built: counts={counts} order={order} belt={layout.belt.present} "
+        f"(z={layout.belt.z_surface:.4f}) bin={layout.bin_info.xy.round(3).tolist() if layout.bin_info else None} "
+        f"btn={layout.button_info.xy.round(3).tolist() if layout.button_info else None} "
+        f"wb={layout.wb_gain.round(2).tolist()} init_cubes={len(init_dets)} warn={layout.warnings}"
+    )
+
+    return BinFillField(ctx, counts, order, layout, sheet, init_dets)

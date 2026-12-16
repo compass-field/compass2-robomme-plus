@@ -1,7 +1,7 @@
-# COMPASS2 (Clean Meta-Skill Run, `clean-r10-v1`) on RoboMME-Plus: frozen task programs
+# COMPASS2-High (`compass2-high-v1`) on RoboMME-Plus: frozen task programs
 
 This repository packages the COMPASS2 method as evaluated on RoboMME-Plus
-(`Hybrid` setting, 10 rollouts per task, independent from-scratch clean run `compass2-clean-r10` using the task-agnostic meta skill): one framework entry point that maps a Plus
+(`Hybrid` setting, 10 rollouts per task, independent from-scratch run `compass2-high-v4-r10` using the task-agnostic `compass2-meta-v4-high` meta skill): one framework entry point that maps a Plus
 task name to the frozen program of that task, and the 16 frozen programs themselves.
 
 ## Layout
@@ -30,22 +30,22 @@ paths of the frozen code are relative to that tree.
 
 | Task | Tag | Commit | Entry point (in `programs/<Task>/sim/robomme/`) |
 | --- | --- | --- | --- |
-| BinFill | bf-c3-final | 3a1762db73 | `plus_run.py --task BinFill` |
-| ButtonUnmask | bu-c3-final | 58071ccb68 | `plus_run.py --task ButtonUnmask` |
-| ButtonUnmaskSwap | bus-c3-final | 26de55f8f4 | `plus_run.py --task ButtonUnmaskSwap` |
-| InsertPeg | ip-c3-final | 5add3d9060 | `plus_run.py --task InsertPeg` |
-| MoveCube | mc-c3-final | 513a687467 | `plus_run.py --task MoveCube` |
-| PatternLock | pl-c3-final | d31b2a0e14 | `plus_run.py --task PatternLock` |
-| PickHighlight | ph-c3-final | 0b8e32b988 | `plus_run.py --task PickHighlight` |
-| PickXtimes | px-c3-final | 545c789237 | `plus_run.py --task PickXtimes` |
-| RouteStick | rs-c3-final | 4fa00a5d59 | `plus_run.py --task RouteStick` |
-| StopCube | sc-c3-final | 1e60a4ce1c | `plus_run.py --task StopCube` |
-| SwingXtimes | sx-c3-final | 1f76bb0ae4 | `plus_run.py --task SwingXtimes` |
-| VideoPlaceButton | vpb-c3-final | e10fd66982 | `plus_run.py --task VideoPlaceButton` |
-| VideoPlaceOrder | vpo-c3-final | 14d10e893f | `plus_run.py --task VideoPlaceOrder` |
-| VideoRepick | vr-c3-final | 39947d1b0b | `plus_run.py --task VideoRepick` |
-| VideoUnmask | vu-c3-final | aa64a90fbe | `plus_run.py --task VideoUnmask` |
-| VideoUnmaskSwap | vus-c3-final | 07455d1590 | `plus_run.py --task VideoUnmaskSwap` |
+| BinFill | bf-c5-final | 4e28468e1a | `plus_run.py --task BinFill` |
+| ButtonUnmask | bu-c5-final | 55814c8afa | `plus_run.py --task ButtonUnmask` |
+| ButtonUnmaskSwap | bus-c5-final | ed77f0f446 | `plus_run.py --task ButtonUnmaskSwap` |
+| InsertPeg | ip-c5-final | b17e45d9c1 | `plus_run.py --task InsertPeg` |
+| MoveCube | mc-c5-final | 47e11a939e | `plus_run.py --task MoveCube` |
+| PatternLock | pl-c5-final | 858fe29f4c | `plus_run.py --task PatternLock` |
+| PickHighlight | ph-c5-final | 57d51dd6ae | `plus_run.py --task PickHighlight` |
+| PickXtimes | px-c5-final | f323e11803 | `plus_run.py --task PickXtimes` |
+| RouteStick | rs-c5-final | e55f6685c3 | `plus_run.py --task RouteStick` |
+| StopCube | sc-c5-final | d923557db6 | `plus_run.py --task StopCube` |
+| SwingXtimes | sx-c5-final | 69848a9be2 | `plus_run.py --task SwingXtimes` |
+| VideoPlaceButton | vpb-c5-final | 9116427c6c | `plus_run.py --task VideoPlaceButton` |
+| VideoPlaceOrder | vpo-c5-final | 5973a1b2ef | `plus_run.py --task VideoPlaceOrder` |
+| VideoRepick | vr-c5-final | 05b8771744 | `plus_run.py --task VideoRepick` |
+| VideoUnmask | vu-c5-final | 3bd732672e | `plus_run.py --task VideoUnmask` |
+| VideoUnmaskSwap | vus-c5-final | dace79b4f1 | `plus_run.py --task VideoUnmaskSwap` |
 
 ## Verify
 
@@ -154,7 +154,7 @@ evaluation environment (Python 3.11 with ManiSkill, numpy, the openpi client).
 ## Develop from scratch with the meta skill
 
 To reproduce or run the open agentic development phase on any RoboMME-Plus task starting from the task-agnostic meta
-skill (`compass2-meta-v3`) and empty base framework (`compass2-base-v2`), see [meta/README.md](meta/README.md) and
+skill (`compass2-meta-v4-high`) and empty base framework (`compass2-base-v2`), see [meta/README.md](meta/README.md) and
 [meta/SKILL.md](meta/SKILL.md).
 
 ## License

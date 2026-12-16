@@ -1,0 +1,8 @@
+{
+  "max_model_calls": 6,
+  "reserve_steps": 160,
+  "vlm_effort": "high",
+  "vlm_timeout": 100,
+  "vlm_max_seconds": 400,
+  "proactive_vlm": true
+}

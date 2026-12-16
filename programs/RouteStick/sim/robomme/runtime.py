@@ -188,20 +188,13 @@ def slerp_limited(q0, q1, max_angle):
     return out / np.linalg.norm(out)
 
 
-def quat_angle(q0, q1) -> float:
-    """Rotation angle (radians, in [0, pi]) between two unit quaternions."""
-    q0, q1 = np.asarray(q0, dtype=float), np.asarray(q1, dtype=float)
-    dot = abs(float(np.dot(q0, q1))) / max(float(np.linalg.norm(q0) * np.linalg.norm(q1)), 1e-12)
-    return float(2.0 * np.arccos(min(dot, 1.0)))
-
-
-def cartesian_to_joint(ep: Episode, o: StepObs, points, grippers, counts,
-                       target_quat=None, rot_step=None) -> np.ndarray:
+def cartesian_to_joint(ep: Episode, o: StepObs, points, grippers, counts, quats=None) -> np.ndarray:
     """Convert end-effector positions into joint-space actions through IK.
 
     This implements the orientation term of the field: corrections turn the gripper back toward the
     stage orientation (the top-down home orientation the policy starts from) by at most ROT_STEP per
-    action. When IK has no solution, the previous joint solution is repeated and counted as `ik_fail`.
+    action, or follow explicit per-point base-frame quaternions when `quats` is supplied. When IK has
+    no solution (or jumps discontinuously), the previous joint solution is repeated and counted as `ik_fail`.
 
     Args:
         ep: The running episode (kinematics and home orientation).
@@ -209,19 +202,21 @@ def cartesian_to_joint(ep: Episode, o: StepObs, points, grippers, counts,
         points: End-effector positions, world frame, metres.
         grippers: Gripper command per point (+1 open, -1 closed).
         counts: Counter updated in place.
+        quats: Optional sequence of unit quaternions (w, x, y, z) in robot base frame, one per point.
 
     Returns:
         Array of shape (len(points), 8): 7 joint angles and the gripper command per action.
     """
     q_now = ep.kin.fk_pose(o.q)[1]
-    tgt = ep.home_quat if target_quat is None else np.asarray(target_quat, dtype=float)
-    rstep = ROT_STEP if rot_step is None else float(rot_step)
-    restore = ep.restore_orientation or (target_quat is not None)
     seed, out = o.q, []
     for k, (p, g) in enumerate(zip(points, grippers), start=1):
-        quat = slerp_limited(q_now, tgt, k * rstep) if restore else q_now
+        if quats is not None:
+            quat = np.asarray(quats[k - 1], dtype=float)
+            quat = quat / (np.linalg.norm(quat) + 1e-12)
+        else:
+            quat = slerp_limited(q_now, ep.home_quat, k * ROT_STEP) if ep.restore_orientation else q_now
         sol = ep.kin.ik(p, quat, seed)
-        if sol is None:
+        if sol is None or (quats is not None and float(np.max(np.abs(sol - seed))) > 0.65):
             counts["ik_fail"] += 1
             sol = seed
         seed = sol
@@ -322,7 +317,7 @@ def run_episode(ep: Episode, task, mode: str = "field", max_steps: int = 1300, l
                               "reason": "field primitive: " + forced["name"], "start": o.p.round(4).tolist(),
                               "geom": geom_id(task.stage()),
                               "corr": np.round(np.asarray(forced["points"], dtype=float), 3).tolist()})
-            plan.extend(cartesian_to_joint(ep, o, forced["points"], forced["grippers"], counts))
+            plan.extend(cartesian_to_joint(ep, o, forced["points"], forced["grippers"], counts, quats=forced.get("quats")))
             plan_src = 2
         if not plan and staged and hasattr(task, "before_query"):
             new = task.before_query(o)
@@ -364,24 +359,17 @@ def run_episode(ep: Episode, task, mode: str = "field", max_steps: int = 1300, l
             pos = np.array([ep.kin.fk(a[:7]) for a in chunk])
             if mode == "field":
                 dec = chunk_decision(stage, o.p, pos)
-                if dec["accept"] and stage.quat is not None and stage.quat_tol > 0:
-                    q_end = ep.kin.fk_pose(chunk[-1][:7])[1]
-                    q_err = quat_angle(q_end, stage.quat)
-                    if q_err > stage.quat_tol:
-                        dec.update(accept=False, reason="orientation error", quat_err=round(q_err, 4))
                 dec.update(step=ep.steps, stage=stage.name, chunk_end=pos[-1].round(4).tolist(),
                            start=o.p.round(4).tolist(), geom=geom_id(stage), chunk=np.round(pos, 3).tolist())
                 if dec["accept"]:
                     counts["accepted_in_workspace" if dec["inside_workspace"] else "accepted_outside"] += 1
                 else:
                     counts["rejected"] += 1
-                    step_sz = 0.012 if stage.max_step is None else float(stage.max_step)
-                    path, cinfo = correction_path(stage, o.p, EXEC_HORIZON, max_step=step_sz)
+                    path, cinfo = correction_path(stage, o.p, EXEC_HORIZON)
                     dec["correction"] = cinfo
                     dec["corr"] = np.round(path, 3).tolist()
                     grip = stage.gripper if stage.gripper is not None else o.cmd_gripper
-                    chunk = cartesian_to_joint(ep, o, path, [grip] * len(path), counts,
-                                               target_quat=stage.quat, rot_step=stage.rot_step)
+                    chunk = cartesian_to_joint(ep, o, path, [grip] * len(path), counts)
                     plan_src = 1
                 decisions.append(dec)
                 if hasattr(task, "on_decision"):

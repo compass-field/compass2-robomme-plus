@@ -1,33 +1,34 @@
-"""Compass2 fine skill for RoboMME-Plus StopCube.
+"""COMPASS2-High fine skill for RoboMME-Plus StopCube (v2 — Top-5 Unseen-Test Hardened).
 
-Architecture (strictly geometry-first, zero simulator ground truth at runtime):
-1. Instruction parser + VLM fallback: extracts target visit count N (arbitrary ordinals/cardinals)
-   and optional object colour qualifiers.
-2. Initial compilation (build_plus): detects table plane, button, flat target disc, and cube(s)
-   via plus_geo (depth-first). Runs evidence_check self-checks; invokes AnswerSheet / compile VLM
-   only when uncertain (missing/flat target, multiple buttons/targets, ambiguous colours, unparseable N).
-3. Per-step fast high-slice tracker (~3.5 ms/step): slices world height strictly above the target disc
-   (h > target_top + 5mm) with robot masking, completely preventing cube-target component merging
-   and near-miss centroid jumps. Tracks multiple high objects dynamically to isolate the moving cube
-   even with static distractors, and escalates to AnswerSheet if multiple live cubes move ambiguously.
-4. Continuous-segment visit counter + curved-trajectory arrival predictor: counts true passes from t=0
-   using continuous segment-to-target distance with hysteresis and teleport-chord guard (immune to
-   ellipse near-misses and fast speeds); predicts arrival time-to-target using both weighted quadratic
-   and circular-arc fits (handling straight lines, circles, ellipses, figure-8s, and variable speed).
-5. Channel-potential field stages (field.py with empty policy workspace): fast approach above button,
-   overhead wrist-camera cap refinement, close ready hover (z_ready = btn_top + 0.028m, gripper closed)
-   so pressing takes ~4.0 steps, channel-potential press ("contact"), and clean retreat.
-6. PremiseMonitor (premises.py): monitors target presence, button presence/stationarity, and cube
-   tracking health; resolves unambiguous shifts from geometry with 0 model calls and falls back to
-   VLM rebuild / memory-preserving heuristic when uncertain (preserving visit counts across re-acquisition).
+Architecture:
+  1. Instruction parsing + proactive high-effort VLM compile at t=0 (0 control steps cost) cross-checked
+     against geometry-first depth perception (plus_geo).
+  2. Exact button cap top-face localization (front depth at t=0, refined by wrist depth while hovering) and
+     measured target disc center/radius (immune to ring_colors and lighting variations).
+  3. Connected-component height-sliced multi-cube tracker with color consistency tie-breaker, auto-switch
+     off static distractors, adaptive cube-height slicing, ghost-free RGB-diff fallback, and occlusion coasting.
+  4. Continuous segment-to-point visit counter with adaptive hysteresis + 2D circular-arc curvature-velocity
+     arrival predictor with optimal integer-tick timing for BOTH ultra-fast (0.8+ m/s) AND slow (0.08 m/s) cubes.
+  5. Empty-W_k channel-potential stages on field.py (approach_above -> descend_ready -> wait_ready -> press)
+     with fresh per-stage Bumps, urgent early-visit direct press, closed-loop rim-stall lift-and-repress recovery,
+     PremiseMonitor (ButtonStillThere, TargetStillThere, CubeTracked), and high-effort VLM rebuild.
 """
 from __future__ import annotations
 
+import base64
+import hashlib
+import io
+import json
+import math
 import os
 import re
+import time
+import urllib.request
+from pathlib import Path
 from typing import Optional
 
 import numpy as np
+from PIL import Image
 from scipy import ndimage
 
 from field import Bump, Stage, Workspace, correction_path
@@ -41,616 +42,981 @@ from tasks.registry import TaskSpec
 SPEC = TaskSpec(
     name="StopCube",
     build_plus="tasks.stopcube_plus:build_plus",
+    robot="gripper",
     skill="stopcube",
-    injector="tools.sc.inject:make",
-    opts={"max_model_calls": 4, "reserve_steps": 60},
+    injector="tools.stopcube.inject:make",
+    opts={
+        "max_model_calls": 6,
+        "reserve_steps": 45,
+        "vlm_effort": "high",
+        "vlm_timeout": 110,
+        "vlm_max_seconds": 360,
+        "proactive_vlm": True,
+        "press_lead_ticks": 2.0,
+    },
 )
 
-X_RANGE = (-0.48, 0.45)
-Y_RANGE = (-0.48, 0.48)
-
+# ---------------------------------------------------------------------------------------------------------
+# Instruction parsing
+# ---------------------------------------------------------------------------------------------------------
 _ORDINAL_WORDS = {
-    "first": 1, "second": 2, "third": 3, "fourth": 4, "fifth": 5,
-    "sixth": 6, "seventh": 7, "eighth": 8, "ninth": 9, "tenth": 10,
-    "eleventh": 11, "twelfth": 12, "thirteenth": 13, "fourteenth": 14, "fifteenth": 15,
-    "sixteenth": 16, "seventeenth": 17, "eighteenth": 18, "nineteenth": 19, "twentieth": 20,
-    "twenty-first": 21, "twenty-second": 22, "twenty-third": 23, "twenty-fourth": 24, "twenty-fifth": 25,
-    "twenty first": 21, "twenty second": 22, "twenty third": 23, "twenty fourth": 24, "twenty fifth": 25,
-    "one": 1, "two": 2, "three": 3, "four": 4, "five": 5,
-    "six": 6, "seven": 7, "eight": 8, "nine": 9, "ten": 10,
-    "eleven": 11, "twelve": 12, "thirteen": 13, "fourteen": 14, "fifteen": 15,
-    "sixteen": 16, "seventeen": 17, "eighteen": 18, "nineteen": 19, "twenty": 20,
+    "first": 1, "1st": 1, "once": 1, "one": 1,
+    "second": 2, "2nd": 2, "twice": 2, "two": 2,
+    "third": 3, "3rd": 3, "three": 3, "thrice": 3,
+    "fourth": 4, "4th": 4, "four": 4,
+    "fifth": 5, "5th": 5, "five": 5,
+    "sixth": 6, "6th": 6, "six": 6,
+    "seventh": 7, "7th": 7, "seven": 7,
+    "eighth": 8, "8th": 8, "eight": 8,
+    "ninth": 9, "9th": 9, "nine": 9,
+    "tenth": 10, "10th": 10, "ten": 10,
+    "eleventh": 11, "11th": 11, "eleven": 11,
+    "twelfth": 12, "12th": 12, "twelve": 12,
+    "thirteenth": 13, "13th": 13, "thirteen": 13,
+    "fourteenth": 14, "14th": 14, "fourteen": 14,
+    "fifteenth": 15, "15th": 15, "fifteenth": 15, "fifteen": 15,
+    "sixteenth": 16, "16th": 16, "sixteen": 16,
+    "seventeenth": 17, "17th": 17, "seventeen": 17,
+    "eighteenth": 18, "18th": 18, "eighteen": 18,
+    "nineteenth": 19, "19th": 19, "nineteen": 19,
+    "twentieth": 20, "20th": 20, "twenty": 20,
+    "twenty-first": 21, "twenty first": 21, "21st": 21,
+    "twenty-second": 22, "twenty second": 22, "22nd": 22,
+    "twenty-third": 23, "twenty third": 23, "23rd": 23,
+    "twenty-fourth": 24, "twenty fourth": 24, "24th": 24,
+    "twenty-fifth": 25, "twenty fifth": 25, "25th": 25,
+    "twenty-sixth": 26, "twenty sixth": 26, "26th": 26,
+    "twenty-seventh": 27, "twenty seventh": 27, "27th": 27,
+    "twenty-eighth": 28, "twenty eighth": 28, "28th": 28,
+    "twenty-ninth": 29, "twenty ninth": 29, "29th": 29,
+    "thirtieth": 30, "30th": 30, "thirty": 30,
 }
-_COLOUR_WORDS = ("red", "green", "blue", "yellow", "orange", "purple", "violet", "magenta",
-                 "pink", "cyan", "white", "black", "grey", "gray", "brown")
+
+_COLOR_WORDS = (
+    "red", "blue", "green", "yellow", "purple", "violet", "magenta",
+    "orange", "pink", "cyan", "teal", "white", "black", "grey", "gray", "brown",
+)
+
+_COLOUR_ALIASES = {
+    "gray": "grey", "grey": "grey",
+    "purple": "purple", "violet": "purple", "magenta": "purple",
+    "cyan": "cyan", "teal": "cyan",
+}
 
 
-def parse_stop_instruction(text: str) -> dict:
-    """Extract target visit count N and optional colour qualifiers from the instruction."""
-    low = (text or "").lower()
-    target_n = None
-    m = re.search(r"\b(\d+)\s*(?:st|nd|rd|th)\b", low)
-    if m:
-        target_n = int(m.group(1))
-    if target_n is None:
+def _colour_matches(name: str, wanted: str) -> bool:
+    a = _COLOUR_ALIASES.get((name or "").strip().lower(), (name or "").strip().lower())
+    b = _COLOUR_ALIASES.get((wanted or "").strip().lower(), (wanted or "").strip().lower())
+    return bool(a and b and (a == b or a in b or b in a))
+
+
+def parse_stop_instruction(instruction: str) -> dict:
+    """Parse visit count N and optional color hints from a StopCube instruction."""
+    text = (instruction or "").strip().lower()
+    visit_n: Optional[int] = None
+    canonical = False
+
+    m_after = re.search(
+        r"after\s+(?:(?:the\s+[a-z]+\s+)|(?:it\s+))?(?:passes|reaches|visits|crosses|skipping)[^.;]*?\b(\d+|[a-z-]+)\s+(?:times?|visits?|passes)\b[^.;]*?\bnext\b",
+        text,
+    )
+    if m_after:
+        tok = m_after.group(1)
+        val = int(tok) if tok.isdigit() else _ORDINAL_WORDS.get(tok)
+        if val is not None and val >= 1:
+            visit_n = val + 1
+
+    if visit_n is None:
+        m_std = re.search(
+            r"(?:for\s+the|on\s+(?:its|the))\s+(twenty[\s-][a-z]+|[a-z0-9-]+)\s+(?:time|visit|pass|arrival)",
+            text,
+        )
+        if m_std:
+            tok = m_std.group(1).strip()
+            val = int(re.sub(r"(st|nd|rd|th)$", "", tok)) if re.fullmatch(r"\d+(?:st|nd|rd|th)?", tok) else _ORDINAL_WORDS.get(tok)
+            if val is not None and val >= 1:
+                visit_n = val
+                canonical = True
+
+    if visit_n is None:
+        m_num = re.search(r"\b(\d+)(?:st|nd|rd|th)\b", text)
+        if m_num:
+            visit_n = int(m_num.group(1))
+    if visit_n is None:
         for w in sorted(_ORDINAL_WORDS.keys(), key=len, reverse=True):
-            if re.search(rf"\b{re.escape(w)}\b", low):
-                if w in ("first", "second", "third", "fourth", "fifth", "sixth", "seventh", "eighth", "ninth",
-                         "tenth", "eleventh", "twelfth", "thirteenth", "fourteenth", "fifteenth",
-                         "sixteenth", "seventeenth", "eighteenth", "nineteenth", "twentieth") or "-" in w or " " in w:
-                    target_n = _ORDINAL_WORDS[w]
-                    break
-                if re.search(rf"\b{re.escape(w)}\s+(?:time|times|visit|visits|pass|passes)\b", low):
-                    target_n = _ORDINAL_WORDS[w]
-                    break
-    if target_n is None:
-        m = re.search(r"\b(\d+)\s*(?:time|times|visit|visits|pass|passes)\b", low)
-        if m:
-            target_n = int(m.group(1))
-    if target_n is not None and not (1 <= target_n <= 50):
-        target_n = None
-
-    colours = {}
-    for role in ("cube", "block", "object", "target", "disc", "ring", "button"):
-        for c in _COLOUR_WORDS:
-            if re.search(rf"\b{c}\s+(?:\w+\s+)?{role}\b", low):
-                key = "cube" if role in ("cube", "block", "object") else ("target" if role in ("target", "disc", "ring") else "button")
-                colours[key] = c
+            if re.search(rf"\b{re.escape(w)}\b", text):
+                visit_n = _ORDINAL_WORDS[w]
                 break
-    return {"target_n": target_n, "colours": colours}
+    if visit_n is None:
+        m_int = re.search(r"\b(\d+)\b", text)
+        if m_int:
+            visit_n = int(m_int.group(1))
+
+    def find_color(noun_pat: str) -> Optional[str]:
+        m = re.search(rf"\b({'|'.join(_COLOR_WORDS)})\s+(?:[a-z]+\s+)?(?:{noun_pat})\b", text)
+        return m.group(1) if m else None
+
+    cube_col = find_color("cube|block|object|box")
+    target_col = find_color("target|ring|pad|circle|goal|marker")
+    button_col = find_color("button|switch")
+
+    return {
+        "visit_count": visit_n,
+        "canonical": canonical and cube_col is None and target_col is None and button_col is None,
+        "cube_color": cube_col,
+        "target_color": target_col,
+        "button_color": button_col,
+        "raw": instruction,
+    }
 
 
-def _active_variant(ctx) -> str:
-    return (os.environ.get("COMPASS_SC_VARIANT")
-            or os.environ.get("COMPASS_VPO_VARIANT")
-            or str(ctx.opts.get("variant", "plus"))).strip().lower()
+# ---------------------------------------------------------------------------------------------------------
+# Geometry helpers (fast depth unprojection, cap refinement, segment distance)
+# ---------------------------------------------------------------------------------------------------------
+def _default_K(K: Optional[np.ndarray] = None) -> np.ndarray:
+    if K is not None and np.asarray(K).shape == (3, 3):
+        return np.asarray(K, dtype=float)
+    try:
+        import perception
+        return np.asarray(perception.K_DEFAULT, dtype=float)
+    except Exception:
+        return np.array([[128.0, 0.0, 128.0], [0.0, 128.0, 128.0], [0.0, 0.0, 1.0]])
 
 
-def _detect_scene(o, cam="front", h_min=0.006, white_balance=True):
-    fr = pg.frame_from_obs(o, cam)
-    return pg.detect(fr, h_min=h_min, x_range=X_RANGE, y_range=Y_RANGE, white_balance=white_balance)
+def unproject_depth(depth_mm: np.ndarray, extrinsic: np.ndarray, K: Optional[np.ndarray] = None,
+                    x_range=(-0.48, 0.46), y_range=(-0.50, 0.50), z_range=(-0.05, 0.25)):
+    """Vectorized depth unprojection to world coordinates; returns (Pw (N,3), uu (N,), vv (N,))."""
+    d = np.asarray(depth_mm, dtype=float).squeeze()
+    if d.ndim != 2:
+        return np.zeros((0, 3)), np.zeros((0,), dtype=int), np.zeros((0,), dtype=int)
+    d_m = d / 1000.0 if np.nanmax(d) > 20.0 else d
+    h, w = d_m.shape
+    Km = _default_K(K)
+    ext = np.asarray(extrinsic, dtype=float)
+    R, t = ext[:, :3], ext[:, 3]
+    uu, vv = np.meshgrid(np.arange(w), np.arange(h))
+    valid = np.isfinite(d_m) & (d_m > 0.03) & (d_m < 3.0)
+    if not np.any(valid):
+        return np.zeros((0, 3)), np.zeros((0,), dtype=int), np.zeros((0,), dtype=int)
+    u_v, v_v, zc = uu[valid], vv[valid], d_m[valid]
+    xc = (u_v - Km[0, 2]) * zc / Km[0, 0]
+    yc = (v_v - Km[1, 2]) * zc / Km[1, 1]
+    Pc = np.stack([xc, yc, zc], axis=-1)
+    Pw = (Pc - t) @ R
+    m = (
+        (Pw[:, 0] >= x_range[0]) & (Pw[:, 0] <= x_range[1]) &
+        (Pw[:, 1] >= y_range[0]) & (Pw[:, 1] <= y_range[1]) &
+        (Pw[:, 2] >= z_range[0]) & (Pw[:, 2] <= z_range[1])
+    )
+    return Pw[m], u_v[m], v_v[m]
 
 
-def fast_high_blobs(o, plane: np.ndarray, h_thresh: float, z_max: float = 0.095,
-                    mask_robot: bool = True, cam: str = "front") -> list[dict]:
-    """Fast (~3.5 ms) 3D blob detection strictly above h_thresh (below z_max) with top-face centroids.
-
-    Slicing above target_top + 5mm prevents cube/target merging on near-misses and crossings.
-    """
-    depth = o.wrist_depth if cam == "wrist" else o.depth
-    ext = o.wrist_extrinsic if cam == "wrist" else o.extrinsic
-    K = o.wrist_K if cam == "wrist" else None
-    if depth is None or ext is None:
-        return []
-    d2 = np.asarray(depth).squeeze()
-    if d2.ndim != 2 or d2.size == 0:
-        return []
-    world = pg.backproject(d2, ext, K)
-    fin = np.all(np.isfinite(world), axis=-1)
-    h = world[..., 2] - (plane[0] * world[..., 0] + plane[1] * world[..., 1] + plane[2])
-
-    # Denoise depth automatically if table plane shows sensor noise (>1.5mm MAD)
-    tab = fin & (np.abs(h) < 0.012) & (world[..., 0] > X_RANGE[0]) & (world[..., 0] < X_RANGE[1])
-    if int(tab.sum()) > 100:
-        r = h[tab]
-        sig = 1.4826 * float(np.median(np.abs(r - np.median(r))))
-        if sig > 0.0015:
-            dm = ndimage.median_filter(np.where(d2 > 0, d2, 0).astype(np.float64), size=3)
-            world = pg.backproject(dm, ext, K)
-            fin = np.all(np.isfinite(world), axis=-1)
-            h = world[..., 2] - (plane[0] * world[..., 0] + plane[1] * world[..., 1] + plane[2])
-
-    m = (fin
-         & (world[..., 0] > X_RANGE[0]) & (world[..., 0] < X_RANGE[1])
-         & (world[..., 1] > Y_RANGE[0]) & (world[..., 1] < Y_RANGE[1])
-         & (h > h_thresh) & (h < z_max))
-
-    if mask_robot and cam == "front" and o.q is not None and len(np.asarray(o.q).ravel()) >= 7:
-        eef = np.concatenate([np.asarray(o.p, dtype=float), np.asarray(getattr(o, "rpy", np.zeros(3)), dtype=float)])
-        if np.any(m):
-            rmask = pg.robot_mask(world, np.asarray(o.q).ravel()[:7], eef, float(o.finger), 0.016)
-            m = m & ~rmask
-
-    if not np.any(m):
-        return []
-
-    lbl, n = ndimage.label(m, structure=np.ones((3, 3)))
-    blobs = []
-    for i in range(1, n + 1):
-        mi = lbl == i
-        cnt = int(mi.sum())
-        if cnt < 7:
-            continue
-        pts = world[mi]
-        hi = h[mi]
-        top = float(np.percentile(hi, 95))
-        mt = hi >= top - 0.004
-        xy_top = pts[mt, :2].mean(axis=0)
-        xy_all = pts[:, :2].mean(axis=0)
-        span = pts[:, :2].max(axis=0) - pts[:, :2].min(axis=0)
-        area_est = float(span[0] * span[1]) * 1e4
-        blobs.append({
-            "xy": xy_all.astype(float),
-            "top_xy": xy_top.astype(float),
-            "top": top,
-            "px": cnt,
-            "area_est": area_est,
-        })
-    return blobs
+def measure_button_cap(Pw: np.ndarray, approx_xy: np.ndarray, table_z: float,
+                       search_r: float = 0.08) -> tuple[np.ndarray, float, int]:
+    """Extract the button cap top-face center and height from world points (eliminates oblique wall bias)."""
+    if len(Pw) == 0:
+        return np.asarray(approx_xy, dtype=float), table_z + 0.034, 0
+    xy = np.asarray(approx_xy, dtype=float)
+    d = np.linalg.norm(Pw[:, :2] - xy[None, :], axis=1)
+    cap_pts = Pw[(d < search_r) & (Pw[:, 2] > table_z + 0.022) & (Pw[:, 2] < table_z + 0.075)]
+    if len(cap_pts) < 8:
+        cap_pts = Pw[(d < search_r) & (Pw[:, 2] > table_z + 0.015) & (Pw[:, 2] < table_z + 0.075)]
+    if len(cap_pts) < 5:
+        return xy, table_z + 0.034, len(cap_pts)
+    cap_top = float(np.percentile(cap_pts[:, 2], 95))
+    top_face = cap_pts[cap_pts[:, 2] >= cap_top - 0.0025]
+    if len(top_face) < 4:
+        top_face = cap_pts
+    lo = np.percentile(top_face[:, :2], 5, axis=0)
+    hi = np.percentile(top_face[:, :2], 95, axis=0)
+    cap_xy = 0.5 * (lo + hi)
+    return cap_xy, cap_top, len(top_face)
 
 
-def _refine_top_xy(o, plane: np.ndarray, approx_xy: np.ndarray, h_thresh: float = 0.022,
-                   search_r: float = 0.055, cam: str = "front") -> Optional[tuple[np.ndarray, float]]:
-    """Return (top_xy, top_z) of the high blob nearest approx_xy, or None."""
-    blobs = fast_high_blobs(o, plane, h_thresh=h_thresh, z_max=0.10, mask_robot=(cam == "front"), cam=cam)
-    cands = [b for b in blobs if np.linalg.norm(b["top_xy"] - approx_xy) <= search_r]
-    if not cands:
+def find_target_masked_depth(Pw: np.ndarray, cap_xy: np.ndarray, cube_xy: Optional[np.ndarray],
+                             table_z: float) -> Optional[tuple[np.ndarray, float, float]]:
+    """Fallback flat-disc target finder when the target touches the button base or cube in plus_geo."""
+    if len(Pw) == 0:
         return None
-    best = min(cands, key=lambda b: np.linalg.norm(b["top_xy"] - approx_xy))
-    return best["top_xy"].copy(), float(best["top"])
+    # Select flat disc height slice (0.007..0.022m above table)
+    m = (Pw[:, 2] > table_z + 0.007) & (Pw[:, 2] <= table_z + 0.022)
+    # Exclude exact square button base (~4.6cm half-size around cap_xy)
+    dx = np.abs(Pw[:, 0] - cap_xy[0])
+    dy = np.abs(Pw[:, 1] - cap_xy[1])
+    m &= ~((dx < 0.047) & (dy < 0.047))
+    # Exclude robot base
+    m &= Pw[:, 0] > -0.45
+    if cube_xy is not None:
+        m &= np.linalg.norm(Pw[:, :2] - cube_xy[None, :], axis=1) > 0.032
+    pts = Pw[m]
+    if len(pts) < 15:
+        return None
+    comps = extract_cube_components(pts, np.zeros(len(pts), int), np.zeros(len(pts), int), None, cell=0.006)
+    if not comps:
+        return None
+    # Pick largest compact flat-disc component
+    best = max(comps, key=lambda c: c["npts"])
+    if best["npts"] < 15:
+        return None
+    # Estimate radius from points belonging to this component
+    near = pts[np.linalg.norm(pts[:, :2] - best["xy"][None, :], axis=1) < 0.055]
+    if len(near) < 15:
+        return None
+    lo, hi = np.percentile(near[:, :2], 3, axis=0), np.percentile(near[:, :2], 97, axis=0)
+    cxy = 0.5 * (lo + hi)
+    r = float(np.clip(0.25 * ((hi[0] - lo[0]) + (hi[1] - lo[1])), 0.018, 0.050))
+    top = float(np.percentile(near[:, 2], 90))
+    return cxy, top, r
+
+
+def refine_button_cap_wrist(o, cap_xy: np.ndarray, cap_top: float) -> Optional[tuple[np.ndarray, float, int]]:
+    """Refine button cap XY and top height using the top-down wrist camera while hovering over the button."""
+    if getattr(o, "wrist_depth", None) is None or getattr(o, "wrist_extrinsic", None) is None:
+        return None
+    Pw, _, _ = unproject_depth(
+        o.wrist_depth, o.wrist_extrinsic, getattr(o, "wrist_K", None),
+        x_range=(cap_xy[0] - 0.08, cap_xy[0] + 0.08),
+        y_range=(cap_xy[1] - 0.08, cap_xy[1] + 0.08),
+        z_range=(cap_top - 0.012, cap_top + 0.015),
+    )
+    if len(Pw) < 25:
+        return None
+    d = np.linalg.norm(Pw[:, :2] - cap_xy[None, :], axis=1)
+    near = Pw[(d < 0.045) & (Pw[:, 2] > cap_top - 0.005) & (Pw[:, 2] < cap_top + 0.008)]
+    if len(near) < 25:
+        return None
+    w_top = float(np.percentile(near[:, 2], 92))
+    top_face = near[near[:, 2] >= w_top - 0.0025]
+    if len(top_face) < 15:
+        return None
+    lo = np.percentile(top_face[:, :2], 5, axis=0)
+    hi = np.percentile(top_face[:, :2], 95, axis=0)
+    w_xy = 0.5 * (lo + hi)
+    if np.linalg.norm(w_xy - cap_xy) > 0.030:
+        return None
+    return w_xy, w_top, len(top_face)
 
 
 def seg_point_dist(a: np.ndarray, b: np.ndarray, p: np.ndarray) -> tuple[float, float]:
-    """Shortest distance from segment a->b to point p, plus parameter u in [0, 1]."""
+    """Minimum distance from point p to segment a->b, and fraction alpha in [0, 1] of closest point."""
     ab = b - a
-    l2 = float(np.dot(ab, ab))
-    if l2 < 1e-12:
+    denom = float(np.dot(ab, ab))
+    if denom < 1e-12:
         return float(np.linalg.norm(p - a)), 0.0
-    u = float(np.clip(np.dot(p - a, ab) / l2, 0.0, 1.0))
-    return float(np.linalg.norm(p - (a + u * ab))), u
+    alpha = float(np.clip(np.dot(p - a, ab) / denom, 0.0, 1.0))
+    closest = a + alpha * ab
+    return float(np.linalg.norm(p - closest)), alpha
 
 
-def fit_circle_2d(pts: np.ndarray) -> Optional[tuple[np.ndarray, float, float]]:
-    """Algebraic circle fit to 2D points (N>=3); returns (center, radius, rms_err) or None."""
-    if len(pts) < 3:
+def wrap_angle(a: float) -> float:
+    return float((a + math.pi) % (2.0 * math.pi) - math.pi)
+
+
+# ---------------------------------------------------------------------------------------------------------
+# Geometry-first initial scene classifier
+# ---------------------------------------------------------------------------------------------------------
+def classify_scene_geo(scene: pg.Scene, Pw: np.ndarray, inst_info: dict) -> dict:
+    """Classify button, target ring, and moving cube purely from 3D geometry (color only as tie-breaker)."""
+    objs = list(scene.objects)
+    table_z = float(scene.plane[2]) if hasattr(scene, "plane") and len(scene.plane) >= 3 else 0.0
+    if not objs:
+        return {"button": None, "target": None, "cube": None, "table_z": table_z, "scores": {}}
+
+    btn_scores = {}
+    for o in objs:
+        xy = np.asarray(o.xy, dtype=float)
+        area_cm2 = float(o.area * 1e4)
+        top = float(o.top)
+        s = 0.0
+        if 0.024 <= top <= 0.075:
+            s += 2.0
+        elif top < 0.020:
+            s -= 3.0
+        if 25.0 <= area_cm2 <= 125.0:
+            s += 2.5
+        elif area_cm2 < 22.0:
+            s -= 1.5
+        if len(Pw) > 0:
+            d = np.linalg.norm(Pw[:, :2] - xy[None, :], axis=1)
+            n_base = int(np.sum((d < 0.07) & (Pw[:, 2] > table_z + 0.008) & (Pw[:, 2] <= table_z + 0.022)))
+            n_cap = int(np.sum((d < 0.06) & (Pw[:, 2] > table_z + 0.024) & (Pw[:, 2] < table_z + 0.065)))
+            if n_base >= 20 and n_cap >= 15:
+                s += 3.0
+        if xy[0] < 0.05:
+            s += 0.15
+        if inst_info.get("button_color") and _colour_matches(o.colour.get("name", ""), inst_info["button_color"]):
+            s += 1.5
+        btn_scores[o.id] = s
+
+    button = max(objs, key=lambda o: btn_scores[o.id])
+    rem = [o for o in objs if o.id != button.id]
+
+    tgt_scores = {}
+    for o in rem:
+        top = float(o.top)
+        area_cm2 = float(o.area * 1e4)
+        aspect = float(o.width / max(o.length, 1e-6))
+        s = 0.0
+        if 0.007 <= top <= 0.022:
+            s += 3.5
+        elif top <= 0.026:
+            s += 0.5
+        else:
+            s -= 3.0
+        if 8.0 <= area_cm2 <= 85.0:
+            s += 1.5
+        if aspect >= 0.72:
+            s += 1.0
+        if inst_info.get("target_color") and _colour_matches(o.colour.get("name", ""), inst_info["target_color"]):
+            s += 1.5
+        tgt_scores[o.id] = s
+
+    target = None
+    if rem:
+        best_t = max(rem, key=lambda o: tgt_scores[o.id])
+        if tgt_scores[best_t.id] > 0.0:
+            target = best_t
+
+    rem_cube = [o for o in rem if target is None or o.id != target.id]
+    cube_scores = {}
+    for o in rem_cube:
+        top = float(o.top)
+        area_cm2 = float(o.area * 1e4)
+        aspect = float(o.width / max(o.length, 1e-6))
+        s = 0.0
+        if 0.018 <= top <= 0.065:
+            s += 3.0
+        if 7.0 <= area_cm2 <= 38.0:
+            s += 2.0
+        elif area_cm2 <= 60.0:
+            s += 0.5
+        if aspect >= 0.65:
+            s += 0.5
+        if inst_info.get("cube_color") and _colour_matches(o.colour.get("name", ""), inst_info["cube_color"]):
+            s += 2.5
+        cube_scores[o.id] = s
+
+    cube = max(rem_cube, key=lambda o: cube_scores[o.id]) if rem_cube else None
+    if target is None and cube is None and rem:
+        cube = rem[0]
+
+    return {
+        "button": button,
+        "target": target,
+        "cube": cube,
+        "table_z": table_z,
+        "scores": {"button": btn_scores, "target": tgt_scores, "cube": cube_scores},
+    }
+
+
+# ---------------------------------------------------------------------------------------------------------
+# Proactive high-effort VLM compile call (t=0, zero control steps spent)
+# ---------------------------------------------------------------------------------------------------------
+def _encode_png_b64(img: Image.Image) -> str:
+    buf = io.BytesIO()
+    img.save(buf, format="PNG")
+    return base64.b64encode(buf.getvalue()).decode("ascii")
+
+
+def _make_candidate_crops(rgb: np.ndarray, objects: list) -> Image.Image:
+    h, w = rgb.shape[:2]
+    im = Image.fromarray(rgb)
+    if not objects:
+        return im.resize((128, 128))
+    tile = 128
+    cols = min(len(objects), 5)
+    rows = (len(objects) + cols - 1) // cols
+    sheet = Image.new("RGB", (cols * tile, rows * (tile + 18)), (20, 20, 20))
+    from PIL import ImageDraw
+    draw = ImageDraw.Draw(sheet)
+    for i, o in enumerate(objects):
+        r, c = divmod(i, cols)
+        u0, v0, u1, v1 = o.bbox
+        pad = max(14, int(0.45 * max(u1 - u0, v1 - v0)))
+        cu0, cv0 = max(0, int(u0) - pad), max(0, int(v0) - pad)
+        cu1, cv1 = min(w, int(u1) + pad), min(h, int(v1) + pad)
+        crop = im.crop((cu0, cv0, max(cu0 + 4, cu1), max(cv0 + 4, cv1))).resize((tile, tile), Image.NEAREST)
+        sheet.paste(crop, (c * tile, r * (tile + 18) + 18))
+        draw.text((c * tile + 4, r * (tile + 18) + 2), f"#{o.id} {o.colour['name']} z={o.top:.3f}", fill=(255, 255, 100))
+    return sheet
+
+
+def compile_stopcube_vlm(rgb: np.ndarray, objects: list, instruction: str, skill_dir: Optional[Path],
+                         out_dir: Optional[Path], calls: list, log, effort: str = "high",
+                         timeout: int = 110, max_calls: int = 6) -> Optional[dict]:
+    """Run a structured high-effort VLM compile call at t=0 via COMPASS_LLM_BROKER (images sent inline)."""
+    broker = os.environ.get("COMPASS_LLM_BROKER", "").strip()
+    if not broker or len(calls) >= max_calls or not objects:
         return None
-    x, y = pts[:, 0], pts[:, 1]
-    A = np.column_stack([2 * x, 2 * y, np.ones_like(x)])
-    b = x * x + y * y
+    model = os.environ.get("COMPILE_MODEL", "gpt-6.1-sol")
+    schema_path = skill_dir / "compiled.schema.json" if skill_dir else None
+    prompt_path = skill_dir / "compile_prompt.md" if skill_dir else None
+    if schema_path and schema_path.exists():
+        schema = json.loads(schema_path.read_text())
+    else:
+        schema = {
+            "type": "object",
+            "additionalProperties": False,
+            "required": ["visit_count", "button_id", "target_id", "cube_id", "distractor_ids",
+                         "cube_color_hint", "special_rule", "confident", "notes"],
+            "properties": {
+                "visit_count": {"type": "integer", "minimum": 1},
+                "button_id": {"type": "integer"},
+                "target_id": {"type": "integer"},
+                "cube_id": {"type": "integer"},
+                "distractor_ids": {"type": "array", "items": {"type": "integer"}},
+                "cube_color_hint": {"type": ["string", "null"]},
+                "special_rule": {"type": ["string", "null"]},
+                "confident": {"type": "boolean"},
+                "notes": {"type": "string"},
+            },
+        }
+    base_prompt = (
+        prompt_path.read_text().strip()
+        if prompt_path and prompt_path.exists()
+        else "Identify visit_count, button_id, target_id, cube_id, and distractor_ids from the instruction and images."
+    )
+
+    lines = [
+        base_prompt,
+        "",
+        f"Task instruction: {instruction!r}",
+        "",
+        "Depth-detected candidates in front view (xy in metres, top height above table in metres, area in cm^2):",
+    ]
+    for o in objects:
+        lines.append(
+            f"  #{o.id}: xy=({o.xy[0]:+.3f}, {o.xy[1]:+.3f}), top={o.top:.3f}m, "
+            f"area={o.area*1e4:.1f}cm^2, L={o.length:.3f}m, W={o.width:.3f}m, "
+            f"colour={o.colour['name']} rgb={o.colour['rgb']}"
+        )
+    prompt_text = "\n".join(lines)
+
+    raw_im = Image.fromarray(rgb).resize((rgb.shape[1] * 3, rgb.shape[0] * 3), Image.NEAREST)
+    ov_im = pg.draw_candidates(rgb, objects, scale=3)
+    crops_im = _make_candidate_crops(rgb, objects)
+
+    images_inline = [
+        {"name": "front.png", "b64": _encode_png_b64(raw_im)},
+        {"name": "overlay.png", "b64": _encode_png_b64(ov_im)},
+        {"name": "crops.png", "b64": _encode_png_b64(crops_im)},
+    ]
+
+    if out_dir is not None:
+        cdir = Path(out_dir) / "compile_vlm"
+        cdir.mkdir(parents=True, exist_ok=True)
+        raw_im.save(cdir / "front.png")
+        ov_im.save(cdir / "overlay.png")
+        crops_im.save(cdir / "crops.png")
+        (cdir / "prompt.txt").write_text(prompt_text)
+
+    req_id = "sc_compile_" + hashlib.sha1((prompt_text + model + effort).encode()).hexdigest()[:10]
+    body = {
+        "id": req_id,
+        "prompt": prompt_text,
+        "model": model,
+        "effort": effort,
+        "timeout": int(timeout),
+        "schema": schema,
+        "images_inline": images_inline,
+    }
+    t0 = time.time()
+    ans, usage, err = None, {}, None
     try:
-        sol, _, rank, _ = np.linalg.lstsq(A, b, rcond=None)
-    except np.linalg.LinAlgError:
-        return None
-    if rank < 3:
-        return None
-    cx, cy, c = float(sol[0]), float(sol[1]), float(sol[2])
-    r2 = c + cx * cx + cy * cy
-    if r2 <= 1e-6:
-        return None
-    r = float(np.sqrt(r2))
-    if not (0.025 <= r <= 0.45):
-        return None
-    center = np.array([cx, cy], dtype=float)
-    dists = np.linalg.norm(pts - center[None], axis=1)
-    rms = float(np.sqrt(np.mean((dists - r) ** 2)))
-    return center, r, rms
+        req = urllib.request.Request(
+            broker.rstrip("/") + "/call",
+            data=json.dumps(body).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=int(timeout) + 30) as resp:
+            payload = json.loads(resp.read().decode("utf-8"))
+        for line in (payload.get("events") or "").splitlines():
+            try:
+                ev_line = json.loads(line)
+                if ev_line.get("type") == "turn.completed":
+                    usage = ev_line.get("usage", {}) or {}
+            except Exception:
+                pass
+        if not usage and isinstance(payload.get("usage"), dict):
+            usage = payload["usage"]
+        outp = payload.get("output")
+        if isinstance(outp, str) and outp.strip():
+            ans = json.loads(outp)
+        elif isinstance(outp, dict):
+            ans = outp
+        elif isinstance(payload.get("answer"), dict):
+            ans = payload["answer"]
+        else:
+            err = payload.get("error") or f"rc={payload.get('returncode')} {(payload.get('stderr') or '')[-200:]}"
+    except Exception as exc:  # noqa: BLE001
+        err = repr(exc)
+
+    wall_s = round(time.time() - t0, 1)
+    rec = {"kind": "compile:stopcube_vlm", "effort": effort, "wall_s": wall_s,
+           "answer": ans if ans is not None else {"error": err}, "usage": usage}
+    calls.append(rec)
+    if out_dir is not None:
+        (Path(out_dir) / "compile_vlm" / "result.json").write_text(json.dumps(rec, indent=2))
+    if log:
+        log(f"vlm compile ({effort}, {wall_s}s): {json.dumps(rec['answer'])[:360]}")
+    return ans
 
 
-def predict_arrival(hist: list[np.ndarray], target_xy: np.ndarray,
-                    max_tau: float = 9.0) -> tuple[Optional[float], float, str]:
-    """Predict steps-to-target tau_star and miss distance d_miss using quadratic + circular-arc kinematics.
+# ---------------------------------------------------------------------------------------------------------
+# Fast per-tick multi-component cube tracker & curvature-velocity predictor
+# ---------------------------------------------------------------------------------------------------------
+def extract_cube_components(pts: np.ndarray, uu: np.ndarray, vv: np.ndarray,
+                            rgb: Optional[np.ndarray], cell: float = 0.008) -> list[dict]:
+    """Split height-sliced points into 2D connected components (prevents merging nearby distractor cubes)."""
+    if len(pts) < 5:
+        return []
+    xy = pts[:, :2]
+    lo = xy.min(axis=0)
+    gx = np.floor((xy[:, 0] - lo[0]) / cell).astype(int)
+    gy = np.floor((xy[:, 1] - lo[1]) / cell).astype(int)
+    nx, ny = int(gx.max()) + 1, int(gy.max()) + 1
+    if nx <= 0 or ny <= 0 or nx * ny > 100000:
+        # Degenerate spread; treat as single cluster fallback
+        top_z = float(np.percentile(pts[:, 2], 95))
+        tp = pts[pts[:, 2] >= top_z - 0.004]
+        if len(tp) < 4:
+            tp = pts
+        cxy = 0.5 * (np.percentile(tp[:, :2], 5, axis=0) + np.percentile(tp[:, :2], 95, axis=0))
+        return [{"xy": cxy, "top": top_z, "npts": len(pts), "rgb": None}]
 
-    Returns (tau_star, d_miss, model_name). Returns (None, 999.0, 'receding') when moving away.
-    """
-    k = min(len(hist), 5)
-    if k < 3:
-        return None, 999.0, "short_hist"
-    pts = np.asarray(hist[-k:], dtype=float)
-    p_now = pts[-1]
-    v_now = pts[-1] - pts[-2]
-    speed = float(np.linalg.norm(v_now))
-    to_tgt = target_xy - p_now
-    d_now = float(np.linalg.norm(to_tgt))
-    if speed < 1e-4:
-        return None, d_now, "static"
-    v_close = float(np.dot(v_now, to_tgt) / max(d_now, 1e-6))
+    grid = np.zeros((nx, ny), dtype=np.uint8)
+    grid[gx, gy] = 1
+    lab, n_comp = ndimage.label(grid, structure=np.ones((3, 3), dtype=int))
+    pt_lab = lab[gx, gy]
 
-    if v_close <= 0.0012 and d_now > 0.020:
-        return None, 999.0, "receding"
-
-    taus = np.linspace(0.1, max_tau, int(max_tau * 10))
-
-    # 1. Weighted quadratic polynomial fit (fall back to linear if sharp V-corner reversal occurred)
-    ts = np.arange(-(k - 1), 1, dtype=float)
-    step_vecs = np.diff(pts, axis=0)
-    step_speeds = np.linalg.norm(step_vecs, axis=1)
-    v_max = float(np.max(step_speeds)) if len(step_speeds) else speed
-    sharp_turn = False
-    if len(step_vecs) >= 2:
-        # Detect sharp reversal (>90 deg turn) inside the fitting window so quadratic never warp-extrapolates
-        dots = np.sum(step_vecs[:-1] * step_vecs[1:], axis=1)
-        if np.any(dots < 0.0):
-            sharp_turn = True
-    deg = 1 if (k < 4 or sharp_turn) else 2
-    w = np.linspace(0.5, 1.0, k)
-    cx = np.polyfit(ts, pts[:, 0], deg, w=w)
-    cy = np.polyfit(ts, pts[:, 1], deg, w=w)
-    q_rms = float(np.sqrt(np.mean((np.polyval(cx, ts) - pts[:, 0]) ** 2 + (np.polyval(cy, ts) - pts[:, 1]) ** 2)))
-    qx = np.polyval(cx, taus)
-    qy = np.polyval(cy, taus)
-    q_ds = np.hypot(qx - target_xy[0], qy - target_xy[1])
-    qi = int(np.argmin(q_ds))
-    best_tau, best_d, best_model = float(taus[qi]), float(q_ds[qi]), ("lin_turn" if sharp_turn else "quad")
-    # Physical speed sanity bound: reject warp-speed extrapolations exceeding 1.65x recent max speed
-    pred_disp = float(np.hypot(qx[qi] - p_now[0], qy[qi] - p_now[1]))
-    if pred_disp > max(0.045, v_max * best_tau * 1.65):
-        # Fall back to constant-velocity linear ray
-        tau_l = float(np.clip(np.dot(to_tgt, v_now) / max(speed * speed, 1e-9), 0.1, max_tau))
-        p_l = p_now + tau_l * v_now
-        best_tau, best_d, best_model = tau_l, float(np.linalg.norm(p_l - target_xy)), "lin_clamped"
-
-    # 2. Constant-curvature circular-arc fit (excels on tight circles like Plus ep1!)
-    if k >= 4:
-        cfit = fit_circle_2d(pts)
-        if cfit is not None:
-            center, r, c_rms = cfit
-            ang = np.unwrap(np.arctan2(pts[:, 1] - center[1], pts[:, 0] - center[0]))
-            d_ang = np.diff(ang)
-            if len(d_ang) >= 2 and np.all(np.sign(d_ang) == np.sign(d_ang[-1])) and abs(float(np.mean(d_ang))) > 0.04:
-                omega = float(np.average(d_ang, weights=np.linspace(0.5, 1.0, len(d_ang))))
-                pred_past = center[None] + r * np.column_stack([
-                    np.cos(ang[-1] + omega * ts), np.sin(ang[-1] + omega * ts)
-                ])
-                arc_rms = float(np.sqrt(np.mean(np.sum((pred_past - pts) ** 2, axis=1))))
-                if c_rms < 0.0020 and arc_rms < 0.0040:
-                    if abs(omega) * (k - 1) > 0.25 and (arc_rms <= q_rms * 1.2 or best_d > 0.022):
-                        ax = center[0] + r * np.cos(ang[-1] + omega * taus)
-                        ay = center[1] + r * np.sin(ang[-1] + omega * taus)
-                        a_ds = np.hypot(ax - target_xy[0], ay - target_xy[1])
-                        ai = int(np.argmin(a_ds))
-                        if float(a_ds[ai]) < 0.016 and (float(a_ds[ai]) < best_d or arc_rms < q_rms):
-                            best_tau, best_d, best_model = float(taus[ai]), float(a_ds[ai]), "arc"
-
-    # 3. Close-range linear tangent check when very close
-    if d_now <= 0.065 and v_close > 0.003:
-        tau_lin = float(np.clip(np.dot(to_tgt, v_now) / max(speed * speed, 1e-9), 0.0, max_tau))
-        p_lin = p_now + tau_lin * v_now
-        d_lin = float(np.linalg.norm(p_lin - target_xy))
-        if d_lin < best_d and tau_lin <= 3.5:
-            best_tau, best_d, best_model = tau_lin, d_lin, "lin"
-
-    return best_tau, best_d, best_model
+    comps = []
+    for cid in range(1, n_comp + 1):
+        m = pt_lab == cid
+        n = int(np.sum(m))
+        if n < 5:
+            continue
+        c_pts = pts[m]
+        top_z = float(np.percentile(c_pts[:, 2], 95))
+        tp_m = c_pts[:, 2] >= top_z - 0.004
+        tp = c_pts[tp_m] if int(np.sum(tp_m)) >= 4 else c_pts
+        p_lo = np.percentile(tp[:, :2], 5, axis=0)
+        p_hi = np.percentile(tp[:, :2], 95, axis=0)
+        cxy = 0.5 * (p_lo + p_hi)
+        span = float(np.max(p_hi - p_lo))
+        if span > 0.14:
+            # Too wide to be a single cube (e.g. accidental table/wall artifact)
+            continue
+        col = None
+        if rgb is not None and len(uu) == len(pts):
+            cu, cv = uu[m], vv[m]
+            if int(np.sum(tp_m)) >= 4:
+                cu, cv = cu[tp_m], cv[tp_m]
+            col = np.median(rgb[cv, cu].astype(float), axis=0)
+        comps.append({"xy": cxy, "top": top_z, "npts": n, "rgb": col})
+    return comps
 
 
-class StopCubeTracker:
-    """Multi-track high-slice cube tracker + continuous-segment visit counter."""
+class CubeTracker:
+    """Connected-component height-sliced moving-cube tracker with color consistency, static-distractor
+    auto-switch, ghost-free RGB-diff fallback, occlusion coasting, and circular-arc prediction."""
 
-    def __init__(self, plane: np.ndarray, btn_xy: np.ndarray, target_xy: np.ndarray,
-                 target_top: float, target_r: float, init_cube_xy: Optional[np.ndarray],
-                 cube_top: float = 0.030, log=None):
-        self.plane = np.asarray(plane, dtype=float)
-        self.btn_xy = np.asarray(btn_xy, dtype=float)
-        self.target_xy = np.asarray(target_xy, dtype=float)
-        self.target_top = float(target_top)
-        self.target_r = float(target_r)
+    def __init__(self, init_xy: np.ndarray, cube_top: float, tgt_top: float, table_z: float,
+                 btn_xy: np.ndarray, bg_rgb: np.ndarray, cube_rgb_hint: Optional[np.ndarray] = None,
+                 strict_color: bool = False):
+        self.init_xy = np.asarray(init_xy, dtype=float).copy()
+        self.xy = self.init_xy.copy()
+        self.vel = np.zeros(2, dtype=float)
+        self.omega = 0.0
+        self.speed = 0.0
+        self.accel = 0.0
         self.cube_top = float(cube_top)
-        self.log = log
+        self.tgt_top = float(tgt_top)
+        self.table_z = float(table_z)
+        self.btn_xy = np.asarray(btn_xy, dtype=float).copy()
+        self.bg_rgb = bg_rgb.astype(np.float32).copy()
+        self._bg_samples: list[np.ndarray] = [self.bg_rgb.copy()]
+        self._bg_clean = False
+        self.cube_rgb = None if cube_rgb_hint is None else np.asarray(cube_rgb_hint, dtype=float)
+        self.strict_color = bool(strict_color)
 
-        self.h_slice = float(np.clip(self.target_top + 0.005, 0.013, max(0.016, self.cube_top - 0.007)))
-        self.enter_r = float(np.clip(self.target_r * 0.88, 0.022, 0.032))
-        self.exit_r = max(self.enter_r + 0.018, 0.048)
+        self.hist: list[tuple[int, np.ndarray, bool]] = [(0, self.xy.copy(), True)]
+        self.unseen_streak = 0
+        self.total_unseen = 0
+        self.fallback_rgb_hits = 0
+        self.last_seen_step = 0
+        self.last_npts = 0
+        self.last_source = "init"
+        self.max_disp_from_init = 0.0
+        self.switched_from_static = False
+        self._other_init_xys: list[np.ndarray] = []
 
-        self.tracks: dict[int, dict] = {}
-        self._next_tid = 1
-        self.active_tid: Optional[int] = None
-        if init_cube_xy is not None:
-            self.active_tid = self._add_track(np.asarray(init_cube_xy, dtype=float), 0, cube_top)
+    def _predict_one(self) -> np.ndarray:
+        if self.speed < 0.001:
+            return self.xy.copy()
+        th = math.atan2(self.vel[1], self.vel[0]) + self.omega
+        return self.xy + self.speed * np.array([math.cos(th), math.sin(th)])
 
-        self.visits = 0
-        self.in_visit = False
-        self.min_d_in_visit = 999.0
-        self.visit_ts: list[int] = []
-        self.unseen_steps = 0
-        self.total_occluded = 0
-        self.multi_moving_flagged = False
-        self.multi_moving_resolved = False
-        self.last_xy: Optional[np.ndarray] = None if init_cube_xy is None else np.asarray(init_cube_xy, dtype=float).copy()
-        self.obs_hist: list[np.ndarray] = [] if init_cube_xy is None else [np.asarray(init_cube_xy, dtype=float).copy()]
-        self.all_hist: list[np.ndarray] = [] if init_cube_xy is None else [np.asarray(init_cube_xy, dtype=float).copy()]
-        self.step_count = 0
-
-    def _add_track(self, xy: np.ndarray, step: int, top: float) -> int:
-        tid = self._next_tid
-        self._next_tid += 1
-        self.tracks[tid] = {
-            "xy": xy.copy(),
-            "start_xy": xy.copy(),
-            "start_t": int(step),
-            "hist": [xy.copy()],
-            "obs_hist": [xy.copy()],
-            "path_len": 0.0,
-            "last_t": int(step),
-            "unseen": 0,
-            "top": float(top),
-        }
-        return tid
-
-    def update_target(self, target_xy: np.ndarray, target_top: Optional[float] = None,
-                      target_r: Optional[float] = None):
-        self.target_xy = np.asarray(target_xy, dtype=float)
-        if target_top is not None:
-            self.target_top = float(target_top)
-            self.h_slice = float(np.clip(self.target_top + 0.005, 0.013, max(0.016, self.cube_top - 0.007)))
-        if target_r is not None:
-            self.target_r = float(target_r)
-            self.enter_r = float(np.clip(self.target_r * 0.88, 0.022, 0.032))
-            self.exit_r = max(self.enter_r + 0.018, 0.048)
-
-    def update_button(self, btn_xy: np.ndarray):
-        self.btn_xy = np.asarray(btn_xy, dtype=float)
-
-    def select_cube_near(self, xy: np.ndarray, step: int):
-        """Force active_tid to the live track closest to xy (used after VLM disambiguation or re-acquisition).
-
-        Preserves visits count when re-acquiring a post-occlusion track (start_t > 5); only recounts
-        when switching to a different cube observed from the start of the episode.
-        """
-        xy = np.asarray(xy, dtype=float)
-        live = [tid for tid, tr in self.tracks.items() if tr["unseen"] <= 4]
-        pool = live if live else list(self.tracks.keys())
-        if not pool:
-            self.active_tid = self._add_track(xy, step, self.cube_top)
-        else:
-            best = min(pool, key=lambda tid: np.linalg.norm(self.tracks[tid]["xy"] - xy))
-            if np.linalg.norm(self.tracks[best]["xy"] - xy) > 0.08:
-                self.active_tid = self._add_track(xy, step, self.cube_top)
-            else:
-                self.active_tid = best
-        tr = self.tracks[self.active_tid]
-        self.last_xy = tr["xy"].copy()
-        self.obs_hist = list(tr["obs_hist"])
-        self.all_hist = list(tr["hist"])
-        self.unseen_steps = 0
-        # Only recount if this track covers the beginning of the episode (switching between 2 cubes from t=0)
-        if tr["start_t"] <= 5 and len(tr["hist"]) >= max(10, self.step_count // 2):
-            self._recount_visits_from_hist(tr["hist"])
-        self.multi_moving_resolved = True
-
-    def _recount_visits_from_hist(self, hist: list[np.ndarray]):
-        self.visits = 0
-        self.in_visit = False
-        self.min_d_in_visit = 999.0
-        self.visit_ts = []
-        for idx, xy in enumerate(hist):
-            prev = hist[idx - 1] if idx > 0 else xy
-            self._advance_visit_state(prev, xy, idx)
-
-    def _advance_visit_state(self, prev_xy: np.ndarray, cur_xy: np.ndarray, step: int) -> Optional[str]:
-        d_now = float(np.linalg.norm(cur_xy - self.target_xy))
-        jump = float(np.linalg.norm(cur_xy - prev_xy))
-        # Guard against teleport / re-acquisition chords falsely intersecting the target
-        if jump <= 0.10:
-            d_seg, _ = seg_point_dist(prev_xy, cur_xy, self.target_xy)
-        else:
-            d_seg = d_now
-        ev = None
-        if not self.in_visit:
-            if d_seg <= self.enter_r and (not self.visit_ts or step - self.visit_ts[-1] >= 4):
-                self.in_visit = True
-                self.visits += 1
-                self.min_d_in_visit = d_seg
-                self.visit_ts.append(step)
-                ev = f"visit #{self.visits} (d_seg={d_seg:.3f}m d={d_now:.3f}m)"
-        else:
-            self.min_d_in_visit = min(self.min_d_in_visit, d_now)
-            if d_now >= self.exit_r or (d_now >= self.enter_r * 1.4 and (d_now - self.min_d_in_visit) >= 0.020
-                                        and step - self.visit_ts[-1] >= 4):
-                self.in_visit = False
-        return ev
-
-    def step(self, o, step: int) -> dict:
-        """Update tracker on StepObs `o`. Returns status dict with events, position, visits."""
-        self.step_count = step
-        blobs = fast_high_blobs(o, self.plane, h_thresh=self.h_slice, z_max=max(0.095, self.cube_top + 0.04))
-        cands = [b for b in blobs if np.linalg.norm(b["top_xy"] - self.btn_xy) > 0.055 and b["area_est"] < 120.0]
-
-        used_c = set()
-        matched_t = set()
-        pairs = []
-        for tid, tr in self.tracks.items():
-            if tr["unseen"] > 15:
-                continue  # retire stale tracks
-            if len(tr["obs_hist"]) >= 2 and tr["unseen"] <= 5:
-                v = tr["obs_hist"][-1] - tr["obs_hist"][-2]
-                pred = tr["xy"] + v
-            else:
-                pred = tr["xy"]
-            gate = 0.058 + 0.020 * min(tr["unseen"], 7)
-            for ci, b in enumerate(cands):
-                d = float(np.linalg.norm(b["top_xy"] - pred))
-                if d <= gate:
-                    pairs.append((d, tid, ci))
-        pairs.sort(key=lambda x: x[0])
-        for d, tid, ci in pairs:
-            if tid in matched_t or ci in used_c:
+    def _match_component(self, comps: list[dict], pred_xy: np.ndarray, gate: float) -> Optional[dict]:
+        best, best_cost = None, 1e9
+        for c in comps:
+            dist = float(np.linalg.norm(c["xy"] - pred_xy))
+            if dist > gate:
                 continue
-            matched_t.add(tid)
-            used_c.add(ci)
-            tr = self.tracks[tid]
-            new_xy = cands[ci]["top_xy"].copy()
-            tr["path_len"] += float(np.linalg.norm(new_xy - tr["xy"]))
-            tr["xy"] = new_xy
-            tr["hist"].append(new_xy)
-            tr["obs_hist"].append(new_xy)
-            tr["last_t"] = step
-            tr["unseen"] = 0
-            tr["top"] = float(cands[ci]["top"])
+            col_pen = 0.0
+            if self.cube_rgb is not None and c["rgb"] is not None:
+                # Soft color consistency tie-breaker (up to ~2.5 cm equivalent cost)
+                rgb_diff = float(np.mean(np.abs(c["rgb"] - self.cube_rgb)))
+                col_pen = min(0.025, 0.00025 * rgb_diff)
+            cost = dist + col_pen
+            if cost < best_cost:
+                best, best_cost = c, cost
+        return best
 
-        # Spawn new tracks for unmatched candidates
-        for ci, b in enumerate(cands):
-            if ci not in used_c:
-                self._add_track(b["top_xy"], step, b["top"])
-
-        # Propagate unseen tracks briefly with velocity decay
-        for tid, tr in self.tracks.items():
-            if tid not in matched_t:
-                tr["unseen"] += 1
-                if len(tr["obs_hist"]) >= 2 and tr["unseen"] <= 8:
-                    v = tr["obs_hist"][-1] - tr["obs_hist"][-2]
-                    pred = tr["xy"] + v * (0.92 ** tr["unseen"])
-                    tr["xy"] = pred
-                    tr["hist"].append(pred.copy())
-
-        # Only consider CURRENTLY LIVE tracks (unseen <= 4) as active moving cubes!
-        live_moving = [tid for tid, tr in self.tracks.items()
-                       if tr["unseen"] <= 4 and tr["path_len"] > 0.025
-                       and np.linalg.norm(tr["xy"] - tr["start_xy"]) > 0.015]
-        if len(live_moving) >= 2 and not self.multi_moving_resolved:
-            self.multi_moving_flagged = True
-        if self.active_tid is None and live_moving:
-            self.active_tid = max(live_moving, key=lambda t: self.tracks[t]["path_len"])
-            if self.tracks[self.active_tid]["start_t"] <= 5:
-                self._recount_visits_from_hist(self.tracks[self.active_tid]["hist"])
-        elif (self.active_tid is not None and self.active_tid in self.tracks
-              and self.tracks[self.active_tid]["unseen"] > 6 and len(live_moving) == 1
-              and live_moving[0] != self.active_tid):
-            # Seamless post-occlusion handoff to the single live moving cube WITHOUT resetting visits!
-            self.active_tid = live_moving[0]
-            if self.log:
-                self.log(f"tracker: re-acquired moving cube on track #{self.active_tid} (preserving visits={self.visits})")
-        elif (self.active_tid is not None and not self.multi_moving_resolved and len(live_moving) == 1
-              and live_moving[0] != self.active_tid and self.tracks[self.active_tid]["path_len"] < 0.015):
-            # Initial guess was static distractor, exactly one other cube moved -> switch and recount from start!
-            self.active_tid = live_moving[0]
-            if self.tracks[self.active_tid]["start_t"] <= 5:
-                self._recount_visits_from_hist(self.tracks[self.active_tid]["hist"])
-            if self.log:
-                self.log(f"tracker: switched active cube to moving track #{self.active_tid}")
-
-        events = []
-        if self.active_tid is not None and self.active_tid in self.tracks:
-            tr = self.tracks[self.active_tid]
-            self.unseen_steps = tr["unseen"]
-            if tr["unseen"] > 0:
-                self.total_occluded += 1
-            prev_xy = self.last_xy if self.last_xy is not None else tr["xy"]
-            cur_xy = tr["xy"]
-            self.last_xy = cur_xy.copy()
-            self.obs_hist = tr["obs_hist"]
-            self.all_hist = tr["hist"]
-            ev = self._advance_visit_state(prev_xy, cur_xy, step)
-            if ev:
-                events.append(ev)
-        else:
-            self.unseen_steps += 1
-
-        return {
-            "events": events,
-            "xy": self.last_xy,
-            "visits": self.visits,
-            "in_visit": self.in_visit,
-            "unseen": self.unseen_steps,
-            "moving_count": len(live_moving),
-        }
-
-    def health(self) -> dict:
-        return {
-            "started": self.active_tid is not None,
-            "merges": 1 if (self.multi_moving_flagged and not self.multi_moving_resolved) else 0,
-            "max_unseen": self.unseen_steps,
-            "unseen": {self.active_tid: self.unseen_steps} if self.active_tid is not None else {},
-            "lost": [self.active_tid] if self.unseen_steps > 10 else [],
-        }
-
-
-# --------------------------------------------------------------------------- #
-# Premises (tasks/premises.py)
-# --------------------------------------------------------------------------- #
-
-class TargetPresentPremise(Premise):
-    """Verify the flat target disc has not moved or disappeared when the cube is away from it."""
-    name = "target_present"
-    cost = 1
-    stale_after = None
-
-    def __init__(self, field_ref):
-        self.f = field_ref
-
-    def check(self, o, step):
-        if self.f.stage().name in ("press", "retreat"):
-            return Check(OK)
-        if step % 4 != 0:
-            return Check(OK)
-        if self.f.tracker.last_xy is not None and np.linalg.norm(self.f.tracker.last_xy - self.f.target_xy) < 0.085:
-            return Check(UNKNOWN, "cube near target")
-        sc = _detect_scene(o, "front", h_min=0.005)
-        lows = [ob for ob in sc.objects if 0.004 <= ob.top <= 0.022 and 4.0 <= ob.area * 1e4 <= 140.0]
-        if not lows:
-            return Check(UNKNOWN, "no flat target seen")
-        nearest = min(lows, key=lambda ob: np.linalg.norm(np.asarray(ob.xy) - self.f.target_xy))
-        dist = float(np.linalg.norm(np.asarray(nearest.xy) - self.f.target_xy))
-        if dist <= 0.026:
-            return Check(OK)
-        return Check(BROKEN, f"target shifted by {dist:.3f}m")
-
-    def resolve(self, window):
-        if not window.frames:
+    def _rgb_diff_fallback(self, o, pred_xy: np.ndarray, gate: float) -> Optional[np.ndarray]:
+        """Fallback when depth slice has <5 points: RGB difference against ghost-free bg projected to cube_top."""
+        if o.rgb is None or o.extrinsic is None:
             return None
-        _, o_last = window.frames[-1]
-        sc = _detect_scene(o_last, "front", h_min=0.005)
-        lows = [ob for ob in sc.objects if 0.004 <= ob.top <= 0.022 and 4.0 <= ob.area * 1e4 <= 140.0]
-        if len(lows) == 1:
-            ob = lows[0]
-            return Resolution(True, {"xy": list(ob.xy), "top": float(ob.top),
-                                     "r": float(np.sqrt(ob.area / np.pi))}, "evidence:single_target")
-        return None
-
-    def best_guess(self, window):
-        return Resolution(True, {"xy": self.f.target_xy.tolist(), "top": self.f.target_top,
-                                 "r": self.f.target_r}, "best_guess:keep_target")
-
-
-class ButtonPresentPremise(Premise):
-    """Verify the push-button stays at btn_xy (and did not shift or start moving)."""
-    name = "button_present"
-    cost = 1
-    stale_after = None
-
-    def __init__(self, field_ref):
-        self.f = field_ref
-
-    def check(self, o, step):
-        if self.f.stage().name in ("press", "retreat"):
-            return Check(OK)
-        if step % 5 != 0:
-            return Check(OK)
-        if self.f.stage().name == "hover_wait":
-            if o.wrist_depth is None or o.wrist_extrinsic is None:
-                return Check(OK)
-            res = _refine_top_xy(o, self.f.plane, self.f.btn_xy, h_thresh=0.020, search_r=0.075, cam="wrist")
-            if res is None:
-                return Check(UNKNOWN, "button not visible in wrist")
-            dist = float(np.linalg.norm(res[0] - self.f.btn_xy))
-            return Check(OK) if dist <= 0.026 else Check(BROKEN, f"button shifted {dist:.3f}m in wrist")
-        res = _refine_top_xy(o, self.f.plane, self.f.btn_xy, h_thresh=0.020, search_r=0.075, cam="front")
-        if res is None:
-            return Check(UNKNOWN, "button occluded in front")
-        dist = float(np.linalg.norm(res[0] - self.f.btn_xy))
-        return Check(OK) if dist <= 0.028 else Check(BROKEN, f"button shifted {dist:.3f}m in front")
-
-    def resolve(self, window):
-        if not window.frames:
+        diff = np.mean(np.abs(o.rgb.astype(np.float32) - self.bg_rgb), axis=-1)
+        h, w = diff.shape
+        Km = _default_K(None)
+        ext = np.asarray(o.extrinsic, dtype=float)
+        R, t = ext[:, :3], ext[:, 3]
+        pc = R @ np.array([pred_xy[0], pred_xy[1], self.cube_top]) + t
+        if pc[2] <= 0.05:
             return None
-        _, o_last = window.frames[-1]
-        sc = _detect_scene(o_last, "front", h_min=0.006)
-        btns = [ob for ob in sc.objects if ob.top > 0.022 and ob.area * 1e4 >= 28.0]
-        if len(btns) == 1:
-            xy = np.asarray(btns[0].xy, dtype=float)
-            ref = _refine_top_xy(o_last, self.f.plane, xy, h_thresh=0.020, search_r=0.06, cam="front")
-            if ref is not None:
-                xy, top = ref
+        uc = Km[0, 0] * pc[0] / pc[2] + Km[0, 2]
+        vc = Km[1, 1] * pc[1] / pc[2] + Km[1, 2]
+        rad_px = int(max(18, min(65, gate * Km[0, 0] / pc[2] + 14)))
+        u0, u1 = max(0, int(uc) - rad_px), min(w, int(uc) + rad_px + 1)
+        v0, v1 = max(0, int(vc) - rad_px), min(h, int(vc) + rad_px + 1)
+        patch = diff[v0:v1, u0:u1]
+        if patch.size == 0:
+            return None
+        mask = patch > 22.0
+        if np.sum(mask) < 12:
+            return None
+        vs, us = np.nonzero(mask)
+        us = us + u0
+        vs = vs + v0
+        ray_c = np.stack([(us - Km[0, 2]) / Km[0, 0], (vs - Km[1, 2]) / Km[1, 1], np.ones_like(us, dtype=float)], axis=-1)
+        cam_w = -R.T @ t
+        ray_w = ray_c @ R
+        valid = np.abs(ray_w[:, 2]) > 1e-4
+        if not np.any(valid):
+            return None
+        s = (self.cube_top - cam_w[2]) / ray_w[valid, 2]
+        valid2 = s > 0.05
+        if not np.any(valid2):
+            return None
+        Pw = cam_w[None, :] + s[valid2, None] * ray_w[valid][valid2]
+        m = np.linalg.norm(Pw[:, :2] - self.btn_xy[None, :], axis=1) > 0.042
+        if o.p[2] < 0.16:
+            m &= np.linalg.norm(Pw[:, :2] - o.p[:2][None, :], axis=1) > 0.065
+        Pw = Pw[m]
+        if len(Pw) < 10:
+            return None
+        cxy = np.median(Pw[:, :2], axis=0)
+        if np.linalg.norm(cxy - pred_xy) > gate * 1.4:
+            return None
+        return cxy
+
+    def update(self, o, step: int, btn_xy: Optional[np.ndarray] = None,
+               tgt_top: Optional[float] = None) -> tuple[np.ndarray, bool]:
+        if btn_xy is not None:
+            self.btn_xy = np.asarray(btn_xy, dtype=float).copy()
+        if tgt_top is not None:
+            self.tgt_top = float(tgt_top)
+
+        # Build ghost-free median background once cube has moved away from init_xy
+        if not self._bg_clean and o.rgb is not None and step in (7, 14):
+            self._bg_samples.append(o.rgb.astype(np.float32).copy())
+            if len(self._bg_samples) >= 3:
+                self.bg_rgb = np.median(np.stack(self._bg_samples, axis=0), axis=0).astype(np.float32)
+                self._bg_clean = True
+
+        pred = self._predict_one()
+        gate = min(0.18, max(0.060, 2.3 * self.speed + 0.040 + 0.015 * self.unseen_streak))
+
+        # Adaptive height slice: handles shorter cubes (~2.2cm) and thicker targets (~1.8cm) cleanly
+        z_lo = min(
+            self.cube_top - 0.005,
+            max(self.table_z + 0.011, self.tgt_top + 0.35 * max(0.006, self.cube_top - self.tgt_top)),
+        )
+        z_hi = max(self.cube_top + 0.025, self.table_z + 0.065)
+        Pw, uu, vv = unproject_depth(o.depth, o.extrinsic, z_range=(z_lo, z_hi))
+
+        found_xy = None
+        found_rgb = None
+        source = "none"
+        npts = 0
+        comps: list[dict] = []
+
+        if len(Pw) >= 5:
+            m = np.linalg.norm(Pw[:, :2] - self.btn_xy[None, :], axis=1) > 0.042
+            if o.p[2] < 0.14:
+                m &= np.linalg.norm(Pw[:, :2] - o.p[:2][None, :], axis=1) > 0.045
+            m &= Pw[:, 0] > -0.45
+            comps = extract_cube_components(Pw[m], uu[m], vv[m], o.rgb)
+
+            # Record other cubes at step 1 to detect if our bound cube is a static distractor
+            if step == 1 and len(comps) > 1:
+                self._other_init_xys = [c["xy"].copy() for c in comps if np.linalg.norm(c["xy"] - self.init_xy) > 0.04]
+
+            matched = self._match_component(comps, pred, gate)
+            if matched is not None:
+                found_xy = matched["xy"]
+                found_rgb = matched["rgb"]
+                npts = matched["npts"]
+                self.cube_top = 0.85 * self.cube_top + 0.15 * matched["top"]
+                source = "depth"
+            elif comps and (step <= 2 or self.unseen_streak >= 5):
+                # Unbounded global re-acquisition only at initial lock or after sustained loss (>=5 ticks),
+                # never snapping to a static distractor during a brief 1-4 tick occlusion!
+                matched_g = self._match_component(comps, pred, 2.0)
+                if matched_g is not None:
+                    found_xy = matched_g["xy"]
+                    found_rgb = matched_g["rgb"]
+                    npts = matched_g["npts"]
+                    source = "depth_reacq"
+
+        # Auto-switch off a static distractor cube if another cube is clearly moving (and color wasn't strictly specified)
+        if (
+            step == 8
+            and not self.strict_color
+            and not self.switched_from_static
+            and self.max_disp_from_init < 0.015
+            and len(comps) >= 2
+        ):
+            movers = []
+            for c in comps:
+                if np.linalg.norm(c["xy"] - self.init_xy) < 0.03:
+                    continue
+                if self._other_init_xys:
+                    d_moved = min(float(np.linalg.norm(c["xy"] - ox)) for ox in self._other_init_xys)
+                    if d_moved > 0.025:
+                        movers.append((d_moved, c))
+            if movers:
+                _, best_m = max(movers, key=lambda x: x[0])
+                found_xy = best_m["xy"]
+                found_rgb = best_m["rgb"]
+                self.cube_rgb = found_rgb
+                self.switched_from_static = True
+                source = "auto_switch_mover"
+
+        if found_xy is None:
+            rgb_xy = self._rgb_diff_fallback(o, pred, gate)
+            if rgb_xy is not None:
+                found_xy = rgb_xy
+                source = "rgb_diff"
+                self.fallback_rgb_hits += 1
+
+        if found_xy is not None:
+            dt = max(1, step - self.last_seen_step)
+            new_vel = (found_xy - self.xy) / dt
+            new_speed = float(np.linalg.norm(new_vel))
+            if source == "auto_switch_mover":
+                self.vel = np.zeros(2)
+                self.speed = 0.0
+                self.omega = 0.0
+                self.accel = 0.0
+            elif self.speed > 0.002 and new_speed > 0.002 and dt <= 3:
+                dth = wrap_angle(math.atan2(new_vel[1], new_vel[0]) - math.atan2(self.vel[1], self.vel[0])) / dt
+                dth = float(np.clip(dth, -0.60, 0.60))
+                self.omega = 0.60 * dth + 0.40 * self.omega
+                self.accel = float(np.clip((new_speed - self.speed) / dt, -0.004, 0.004))
+                self.vel = new_vel
+                self.speed = new_speed
             else:
-                top = float(btns[0].top)
-            return Resolution(True, {"xy": xy.tolist(), "top": top}, "evidence:single_button")
-        return None
+                self.omega *= 0.5
+                self.accel = 0.0
+                self.vel = new_vel
+                self.speed = new_speed
+            self.xy = found_xy
+            if found_rgb is not None:
+                self.cube_rgb = found_rgb if self.cube_rgb is None else (0.85 * self.cube_rgb + 0.15 * found_rgb)
+            self.max_disp_from_init = max(self.max_disp_from_init, float(np.linalg.norm(self.xy - self.init_xy)))
+            self.unseen_streak = 0
+            self.last_seen_step = step
+            self.last_npts = npts
+            self.last_source = source
+            self.hist.append((step, self.xy.copy(), True))
+            return self.xy.copy(), True
 
-    def best_guess(self, window):
-        return Resolution(True, {"xy": self.f.btn_xy.tolist(), "top": self.f.btn_top}, "best_guess:keep_button")
+        self.unseen_streak += 1
+        self.total_unseen += 1
+        self.last_npts = 0
+        self.last_source = "coast"
+        self.xy = pred
+        if self.speed > 0.001:
+            th = math.atan2(self.vel[1], self.vel[0]) + self.omega
+            self.vel = self.speed * np.array([math.cos(th), math.sin(th)])
+        self.hist.append((step, self.xy.copy(), False))
+        return self.xy.copy(), False
+
+    def predict_trajectory(self, horizon: float = 8.0, du: float = 0.2) -> tuple[np.ndarray, np.ndarray]:
+        """Roll forward 2D constant-curvature + damped-acceleration trajectory from current state."""
+        steps = np.arange(0.0, horizon + 1e-6, du)
+        pts = np.zeros((len(steps), 2), dtype=float)
+        p = self.xy.copy()
+        s = self.speed
+        th = math.atan2(self.vel[1], self.vel[0]) if s > 1e-5 else 0.0
+        omega = self.omega
+        accel = self.accel
+        seen_pts = [xy for _, xy, ok in self.hist[-5:] if ok]
+        if len(seen_pts) >= 3:
+            v1 = seen_pts[-2] - seen_pts[-3]
+            v2 = seen_pts[-1] - seen_pts[-2]
+            s1, s2 = float(np.linalg.norm(v1)), float(np.linalg.norm(v2))
+            if s1 > 0.002 and s2 > 0.002:
+                dth_last = float(np.clip(wrap_angle(math.atan2(v2[1], v2[0]) - math.atan2(v1[1], v1[0])), -0.60, 0.60))
+                if len(seen_pts) >= 4:
+                    v0 = seen_pts[-3] - seen_pts[-4]
+                    s0 = float(np.linalg.norm(v0))
+                    if s0 > 0.002:
+                        dth_prev = float(np.clip(wrap_angle(math.atan2(v1[1], v1[0]) - math.atan2(v0[1], v0[0])), -0.60, 0.60))
+                        omega = 0.65 * dth_last + 0.35 * dth_prev
+                    else:
+                        omega = dth_last
+                else:
+                    omega = dth_last
+                accel = float(np.clip(s2 - s1, -0.004, 0.004))
+                s = s2
+                th = math.atan2(v2[1], v2[0])
+
+        s_lo, s_hi = max(0.001, 0.30 * s), max(0.005, 1.75 * s)
+        pts[0] = p
+        for i in range(1, len(steps)):
+            th_mid = th + 0.5 * omega * du
+            s_mid = float(np.clip(s + 0.25 * accel * du, s_lo, s_hi))
+            p = p + s_mid * np.array([math.cos(th_mid), math.sin(th_mid)]) * du
+            th += omega * du
+            s = float(np.clip(s + 0.5 * accel * du, s_lo, s_hi))
+            accel *= 0.92
+            pts[i] = p
+        return steps, pts
 
 
-class CubeTrackedPremise(Premise):
-    """Verify the moving cube is tracked (not lost > 8 steps or ambiguously multi-cube)."""
-    name = "cube_tracked"
+# ---------------------------------------------------------------------------------------------------------
+# Visit Counter + Optimal-Tick Trigger Controller
+# ---------------------------------------------------------------------------------------------------------
+class VisitController:
+    """Counts target visits from t=0 with hysteresis & segment-distance, and triggers on optimal tick."""
+
+    def __init__(self, target_n: int, tgt_xy: np.ndarray, tgt_radius: float,
+                 press_lead_ticks: float = 2.0):
+        self.target_n = max(1, int(target_n))
+        self.tgt_xy = np.asarray(tgt_xy, dtype=float).copy()
+        self.tgt_radius = float(tgt_radius)
+        self.press_lead_ticks = float(press_lead_ticks)
+        self._update_thresholds()
+
+        self.visits: list[dict] = []
+        self.in_target = False
+        self.last_visit_step = -100
+        self.prev_xy: Optional[np.ndarray] = None
+        self.started_on_target = False
+
+    def _update_thresholds(self):
+        self.d_enter = float(np.clip(self.tgt_radius + 0.004, 0.020, 0.038))
+        self.d_exit = float(max(self.d_enter + 0.016, 0.050))
+        self.d_trigger = float(min(self.d_enter, max(0.019, self.tgt_radius + 0.001)))
+
+    def set_target(self, tgt_xy: np.ndarray, tgt_radius: Optional[float] = None):
+        self.tgt_xy = np.asarray(tgt_xy, dtype=float).copy()
+        if tgt_radius is not None:
+            self.tgt_radius = float(tgt_radius)
+        self._update_thresholds()
+
+    def update(self, step: int, cube_xy: np.ndarray) -> Optional[dict]:
+        cur = np.asarray(cube_xy, dtype=float)
+        d_now = float(np.linalg.norm(cur - self.tgt_xy))
+        if self.prev_xy is None:
+            self.prev_xy = cur.copy()
+            if d_now <= self.d_enter:
+                self.started_on_target = True
+                self.in_target = True
+            return None
+
+        d_seg, alpha = seg_point_dist(self.prev_xy, cur, self.tgt_xy)
+        self.prev_xy = cur.copy()
+        event = None
+
+        if self.in_target:
+            if self.visits and d_seg < self.visits[-1]["min_d"]:
+                self.visits[-1]["min_d"] = round(d_seg, 4)
+                self.visits[-1]["min_t"] = round((step - 1) + alpha, 2)
+            if d_now >= self.d_exit:
+                self.in_target = False
+        else:
+            if d_seg <= self.d_enter and (step - self.last_visit_step) >= 5:
+                self.in_target = True
+                self.last_visit_step = step
+                event = {
+                    "visit": len(self.visits) + 1,
+                    "enter_step": step,
+                    "min_t": round((step - 1) + alpha, 2),
+                    "min_d": round(d_seg, 4),
+                }
+                self.visits.append(event)
+                if d_now >= self.d_exit:
+                    self.in_target = False
+        return event
+
+    @property
+    def armed(self) -> bool:
+        """True when N-1 visits have completed and exited, and we are waiting for visit N."""
+        return len(self.visits) == self.target_n - 1 and not self.in_target
+
+    @property
+    def on_nth_visit(self) -> bool:
+        """True when cube has just entered the N-th visit zone and has not yet exited."""
+        return len(self.visits) == self.target_n and self.in_target
+
+    def should_press(self, tracker: CubeTracker, lead_ticks: Optional[float] = None) -> tuple[bool, dict]:
+        """Optimal-tick press decision for both ultra-fast (0.8+ m/s) and slow (0.08 m/s) cubes."""
+        tau = self.press_lead_ticks if lead_ticks is None else float(lead_ticks)
+        cur_d = float(np.linalg.norm(tracker.xy - self.tgt_xy))
+        if not (self.armed or self.on_nth_visit):
+            return False, {"armed": False, "visits": len(self.visits), "in_target": self.in_target}
+
+        horizon = max(tau + 5.0, 10.0)
+        du = 0.2
+        us, pts = tracker.predict_trajectory(horizon=horizon, du=du)
+        dists = np.linalg.norm(pts - self.tgt_xy[None, :], axis=1)
+        idx = int(np.argmin(dists))
+        u_best = float(us[idx])
+        d_best = float(dists[idx])
+
+        err_now = float(np.interp(tau, us, dists))
+        err_wait1 = float(np.interp(tau + 1.0, us, dists))
+        info = {
+            "u_best": round(u_best, 2), "d_best": round(d_best, 4),
+            "err_now": round(err_now, 4), "err_wait1": round(err_wait1, 4),
+            "cur_d": round(cur_d, 4), "tau": round(tau, 2), "d_trig": round(self.d_trigger, 4),
+        }
+
+        # When already inside the N-th visit zone: wait if slow cube is still converging toward center
+        # (u_best > tau + 0.45 and waiting 1 tick significantly improves accuracy), else fire immediately!
+        if self.on_nth_visit or cur_d <= self.d_enter:
+            if u_best <= tau + 0.45 or err_now <= err_wait1 + 0.0015 or tracker.speed < 0.0015:
+                info["why"] = "in_nth_visit_optimal" if self.on_nth_visit else "in_target_optimal"
+                return True, info
+            info["why"] = "in_nth_visit_waiting_center"
+            return False, info
+
+        if d_best <= self.d_trigger and u_best <= tau + 1.15:
+            if u_best <= tau + 0.15 or err_now <= err_wait1:
+                info["why"] = "predicted_optimal_tick"
+                return True, info
+        return False, info
+
+
+# ---------------------------------------------------------------------------------------------------------
+# Premises (ButtonStillThere, TargetStillThere, CubeTracked)
+# ---------------------------------------------------------------------------------------------------------
+class ButtonStillThere(Premise):
+    name = "button_still_there"
     cost = 0
     stale_after = None
 
@@ -658,205 +1024,340 @@ class CubeTrackedPremise(Premise):
         self.f = field_ref
 
     def check(self, o, step):
-        if self.f.stage().name in ("press", "retreat"):
+        if np.linalg.norm(o.p[:2] - self.f.cap_xy) < 0.085 and o.p[2] < 0.16:
+            return Check(UNKNOWN, "gripper over button")
+        if step % 3 != 0:
             return Check(OK)
-        if self.f.tracker.multi_moving_flagged and not self.f.tracker.multi_moving_resolved:
-            return Check(BROKEN, "multiple moving cubes detected")
-        if self.f.tracker.unseen_steps > 8:
-            return Check(BROKEN, f"cube unseen for {self.f.tracker.unseen_steps} steps")
-        if self.f.tracker.unseen_steps > 0:
-            return Check(UNKNOWN, f"cube temporarily occluded ({self.f.tracker.unseen_steps})")
+        Pw, _, _ = unproject_depth(o.depth, o.extrinsic, z_range=(self.f.table_z + 0.020, self.f.table_z + 0.075))
+        cap_xy, cap_top, npts = measure_button_cap(Pw, self.f.cap_xy, self.f.table_z, search_r=0.065)
+        if npts < 6:
+            return Check(BROKEN, f"button cap unseen near {self.f.cap_xy.round(3).tolist()}")
+        if np.linalg.norm(cap_xy - self.f.cap_xy) > 0.030:
+            return Check(BROKEN, f"button shifted to {cap_xy.round(3).tolist()}")
         return Check(OK)
 
     def resolve(self, window):
-        if self.f.tracker.multi_moving_flagged and not self.f.tracker.multi_moving_resolved:
-            return None
         if not window.frames:
             return None
-        _, o_last = window.frames[-1]
-        blobs = fast_high_blobs(o_last, self.f.plane, h_thresh=self.f.tracker.h_slice)
-        cands = [b for b in blobs if np.linalg.norm(b["top_xy"] - self.f.btn_xy) > 0.055]
-        if len(cands) == 1:
-            return Resolution(True, {"xy": cands[0]["top_xy"].tolist()}, "evidence:single_reacquired")
+        _, o = window.frames[-1]
+        sc = pg.detect(pg.frame_from_obs(o, "front"))
+        Pw, _, _ = unproject_depth(o.depth, o.extrinsic, z_range=(self.f.table_z + 0.005, self.f.table_z + 0.08))
+        cls = classify_scene_geo(sc, Pw, self.f.inst_info)
+        if cls["button"] is not None:
+            cxy, ctop, npts = measure_button_cap(Pw, np.asarray(cls["button"].xy), self.f.table_z)
+            if npts >= 6:
+                return Resolution(True, {"cap_xy": cxy.tolist(), "cap_top": ctop}, "geo_redetect")
         return None
 
     def best_guess(self, window):
-        xy = self.f.tracker.last_xy if self.f.tracker.last_xy is not None else self.f.target_xy
-        return Resolution(True, {"xy": xy.tolist()}, "best_guess:last_cube")
+        return Resolution(True, {"cap_xy": self.f.cap_xy.tolist(), "cap_top": self.f.cap_top}, "best_guess:keep")
 
 
-# --------------------------------------------------------------------------- #
-# Main Task Field
-# --------------------------------------------------------------------------- #
+class TargetStillThere(Premise):
+    name = "target_still_there"
+    cost = 1
+    stale_after = None
 
+    def __init__(self, field_ref):
+        self.f = field_ref
+
+    def check(self, o, step):
+        if self.f.target_missing:
+            if np.linalg.norm(self.f.tracker.xy - self.f.cube0_xy) > 0.065:
+                return Check(BROKEN, "target uncovered after t=0 merge")
+            return Check(UNKNOWN, "waiting for cube to uncover target")
+        if np.linalg.norm(self.f.tracker.xy - self.f.tgt_xy) < 0.075:
+            return Check(UNKNOWN, "cube near target")
+        if step % 5 != 0:
+            return Check(OK)
+        Pw, _, _ = unproject_depth(o.depth, o.extrinsic, z_range=(self.f.table_z + 0.008, self.f.table_z + 0.022))
+        if len(Pw) == 0:
+            return Check(UNKNOWN, "no low points")
+        d = np.linalg.norm(Pw[:, :2] - self.f.tgt_xy[None, :], axis=1)
+        n_core = int(np.sum(d < min(0.020, max(0.014, self.f.tgt_radius * 0.65))))
+        if n_core < 8:
+            return Check(BROKEN, f"target core missing at {self.f.tgt_xy.round(3).tolist()} (n_core={n_core})")
+        near = Pw[d < self.f.tgt_radius + 0.025]
+        if len(near) >= 12:
+            cxy = np.median(near[:, :2], axis=0)
+            if np.linalg.norm(cxy - self.f.tgt_xy) > 0.018:
+                return Check(BROKEN, f"target shifted to {cxy.round(3).tolist()}")
+        return Check(OK)
+
+    def resolve(self, window):
+        if not window.frames:
+            return None
+        _, o = window.frames[-1]
+        sc = pg.detect(pg.frame_from_obs(o, "front"))
+        cands = [
+            ob for ob in sc.objects
+            if 0.007 <= ob.top <= 0.023
+            and np.linalg.norm(np.asarray(ob.xy) - self.f.cap_xy) > 0.08
+            and np.linalg.norm(np.asarray(ob.xy) - self.f.tracker.xy) > 0.05
+        ]
+        if len(cands) == 1:
+            ob = cands[0]
+            r = float(np.sqrt(max(ob.area, 1e-4) / math.pi))
+            return Resolution(True, {"tgt_xy": list(ob.xy), "tgt_top": float(ob.top), "tgt_radius": r}, "geo_redetect")
+        Pw, _, _ = unproject_depth(o.depth, o.extrinsic, z_range=(self.f.table_z + 0.005, self.f.table_z + 0.03))
+        fb = find_target_masked_depth(Pw, self.f.cap_xy, self.f.tracker.xy, self.f.table_z)
+        if fb is not None:
+            cxy, ctop, cr = fb
+            return Resolution(True, {"tgt_xy": cxy.tolist(), "tgt_top": ctop, "tgt_radius": cr}, "geo_masked_disc")
+        return None
+
+    def best_guess(self, window):
+        return Resolution(
+            True,
+            {"tgt_xy": self.f.tgt_xy.tolist(), "tgt_top": self.f.tgt_top, "tgt_radius": self.f.tgt_radius},
+            "best_guess:keep",
+        )
+
+
+class CubeTracked(Premise):
+    name = "cube_tracked"
+    cost = 2
+    stale_after = 12
+
+    def __init__(self, field_ref):
+        self.f = field_ref
+
+    def check(self, o, step):
+        if self.f.pressed:
+            return Check(OK)
+        if self.f.tracker.unseen_streak == 0:
+            return Check(OK)
+        return Check(UNKNOWN, f"cube unseen for {self.f.tracker.unseen_streak} ticks")
+
+    def resolve(self, window):
+        if not window.frames:
+            return None
+        _, o = window.frames[-1]
+        sc = pg.detect(pg.frame_from_obs(o, "front"))
+        cands = [
+            ob for ob in sc.objects
+            if ob.top >= 0.018
+            and np.linalg.norm(np.asarray(ob.xy) - self.f.cap_xy) > 0.085
+            and np.linalg.norm(np.asarray(ob.xy) - self.f.tgt_xy) > 0.01
+        ]
+        if len(cands) == 1:
+            return Resolution(True, {"cube_xy": list(cands[0].xy)}, "geo_reacquire")
+        return None
+
+    def best_guess(self, window):
+        return Resolution(True, {"cube_xy": self.f.tracker.xy.tolist()}, "best_guess:coast")
+
+
+# ---------------------------------------------------------------------------------------------------------
+# StopCube Task Field
+# ---------------------------------------------------------------------------------------------------------
 class StopCubeField:
-    """Four-stage channel-potential field for StopCube with continuous tracking and arrival prediction."""
+    """Empty-W_k channel-potential field for StopCube with exact timing and closed-loop button press."""
 
-    def __init__(self, ctx, target_n: int, btn_xy: np.ndarray, btn_top: float,
-                 target_xy: np.ndarray, target_top: float, target_r: float,
-                 init_cube_xy: Optional[np.ndarray], cube_top: float,
-                 plane: np.ndarray, sheet: asr.AnswerSheet, ladder: pr.FallbackLadder,
-                 init_rgb: np.ndarray, triggers: list[str], allow_model: bool = True):
+    def __init__(self, ctx, target_n: int, cap_xy: np.ndarray, cap_top: float,
+                 tgt_xy: np.ndarray, tgt_top: float, tgt_radius: float,
+                 cube_xy: np.ndarray, cube_top: float, table_z: float,
+                 bg_rgb: np.ndarray, inst_info: dict, cube_rgb_hint: Optional[np.ndarray] = None,
+                 target_missing: bool = False, vlm_summary: Optional[dict] = None,
+                 ladder: Optional[pr.FallbackLadder] = None):
         self.ctx = ctx
         self.log = ctx.log
+        self.opts = ctx.opts
+        self.inst_info = inst_info
+        self.vlm_summary = vlm_summary or {}
+        self.ladder = ladder or pr.FallbackLadder(log=ctx.log)
+
         self.target_n = int(target_n)
-        self.btn_xy = np.asarray(btn_xy, dtype=float)
-        self.btn_top = float(btn_top)
-        self.target_xy = np.asarray(target_xy, dtype=float)
-        self.target_top = float(target_top)
-        self.target_r = float(target_r)
-        self.plane = np.asarray(plane, dtype=float)
-        self.sheet = sheet
-        self.ladder = ladder
-        self.init_rgb = init_rgb.copy()
-        self.triggers = list(triggers)
-        self.allow_model = bool(allow_model)
+        self.table_z = float(table_z)
+        self.cap_xy = np.asarray(cap_xy, dtype=float).copy()
+        self.cap_top = float(cap_top)
+        self.tgt_xy = np.asarray(tgt_xy, dtype=float).copy()
+        self.tgt_top = float(tgt_top)
+        self.tgt_radius = float(tgt_radius)
+        self.cube0_xy = np.asarray(cube_xy, dtype=float).copy()
+        self.target_missing = bool(target_missing)
 
-        # Calibrated on original RoboMME + fast-circle stress: z_ready = btn_top + 0.028m -> 4.0 steps to trigger
-        self.ready_clearance = float(ctx.opts.get("ready_clearance", 0.028))
-        self.press_depth = float(ctx.opts.get("press_depth", 0.015))
-        self.press_lead_base = float(ctx.opts.get("press_lead", 3.2))
-        self.approach_step = float(ctx.opts.get("approach_step", 0.022))
-        self.press_step = float(ctx.opts.get("press_step", 0.014))
+        self.hover_offset = float(self.opts.get("hover_offset", 0.024))
+        self.press_lead_ticks = float(self.opts.get("press_lead_ticks", 2.0))
+        self.approach_step = float(self.opts.get("approach_step", 0.055))
+        self.descend_step = float(self.opts.get("descend_step", 0.042))
+        self.press_step = float(self.opts.get("press_step", 0.045))
 
-        self.tracker = StopCubeTracker(plane, self.btn_xy, self.target_xy, self.target_top,
-                                       self.target_r, init_cube_xy, cube_top=cube_top, log=ctx.log)
+        self.wrist_refined = False
+        self.pressed = False
+        self.press_start_step: Optional[int] = None
+        self.press_trigger_info: dict = {}
+        self.press_micro_idx = 0
+        self.rim_lift_until: Optional[int] = None
+        self._prev_press_z: Optional[float] = None
+        self._press_stall_ticks: int = 0
+        self.micro_offsets = [
+            np.array([0.0, 0.0]),
+            np.array([-0.009, 0.0]),
+            np.array([0.009, 0.0]),
+            np.array([0.0, 0.009]),
+            np.array([0.0, -0.009]),
+        ]
 
-        self.k = 0  # 0: approach_above, 1: approach_ready, 2: hover_wait, 3: press, 4: retreat
-        self._changed = True
-        self._wrist_refined = False
-        self._press_steps = 0
-        self._press_trigger_info: Optional[dict] = None
-        self._step = 0
+        strict_col = bool(inst_info.get("cube_color"))
+        self.tracker = CubeTracker(
+            init_xy=cube_xy, cube_top=cube_top, tgt_top=tgt_top, table_z=table_z,
+            btn_xy=self.cap_xy, bg_rgb=bg_rgb, cube_rgb_hint=cube_rgb_hint,
+            strict_color=strict_col,
+        )
+        self.visits = VisitController(
+            target_n=self.target_n, tgt_xy=self.tgt_xy, tgt_radius=self.tgt_radius,
+            press_lead_ticks=self.press_lead_ticks,
+        )
+
+        self.sheet = asr.AnswerSheet(
+            effort=str(self.opts.get("vlm_effort", "high")),
+            max_calls=int(self.opts.get("max_model_calls", 6)),
+            max_seconds=float(self.opts.get("vlm_max_seconds", 360)),
+            timeout=int(self.opts.get("vlm_timeout", 110)),
+            retries=0,
+            cache_dir=ctx.out / "looks" if ctx.out else None,
+            log=ctx.log,
+        )
 
         self.monitor = PremiseMonitor(
-            [CubeTrackedPremise(self), TargetPresentPremise(self), ButtonPresentPremise(self)],
+            [ButtonStillThere(self), TargetStillThere(self), CubeTracked(self)],
             step_limit=ctx.step_limit,
-            reserve=int(ctx.opts.get("reserve_steps", 60)),
+            reserve=int(self.opts.get("reserve_steps", 45)),
             quiet=3,
-            quiet_max=6,
+            quiet_max=10,
             max_rebuilds=2,
             rebuild=self._rebuild,
             on_resolved=self._resolved,
             log=ctx.log,
             trace=ctx.trace,
         )
+
+        self.k = 0  # 0=approach_above, 1=descend_ready, 2=wait_ready, 3=press
+        self._changed = True
         self._stages = self._make_stages()
+
+        if self.log:
+            self.log(
+                f"StopCubeField init: N={self.target_n}, cap_xy={self.cap_xy.round(4).tolist()}, "
+                f"cap_top={self.cap_top:.4f}, tgt_xy={self.tgt_xy.round(4).tolist()}, "
+                f"tgt_r={self.tgt_radius:.4f}, d_enter={self.visits.d_enter:.4f}, "
+                f"d_trig={self.visits.d_trigger:.4f}, z_ready={self.z_ready:.4f}, lead={self.press_lead_ticks}"
+            )
 
     @property
     def z_above(self) -> float:
-        return max(0.125, self.btn_top + 0.095)
+        return self.cap_top + 0.105
 
     @property
     def z_ready(self) -> float:
-        return max(0.052, self.btn_top + self.ready_clearance)
+        return self.cap_top + self.hover_offset
 
     @property
     def z_press(self) -> float:
-        return max(0.010, self.btn_top - self.press_depth)
+        return max(0.008, self.cap_top - 0.025)
+
+    def _fresh_bumps(self) -> list[Bump]:
+        bumps = []
+        if np.linalg.norm(self.tgt_xy - self.cap_xy) > 0.14:
+            bumps.append(
+                Bump("target_zone", np.array([self.tgt_xy[0], self.tgt_xy[1], self.table_z + 0.03]),
+                     np.array([0.055, 0.055, 0.055]), weight=0.6)
+            )
+        return bumps
 
     def _make_stages(self) -> list[Stage]:
-        # Never share Bump objects between stages (Stage.__post_init__ mutates kappa in place).
-        g_above = np.array([self.btn_xy[0], self.btn_xy[1], self.z_above])
-        g_ready = np.array([self.btn_xy[0], self.btn_xy[1], self.z_ready])
-        g_press = np.array([self.btn_xy[0], self.btn_xy[1], self.z_press])
-        g_retreat = np.array([self.btn_xy[0], self.btn_xy[1], self.z_above + 0.02])
+        g_above = np.array([self.cap_xy[0], self.cap_xy[1], self.z_above])
+        g_ready = np.array([self.cap_xy[0], self.cap_xy[1], self.z_ready])
+        off = self.micro_offsets[self.press_micro_idx % len(self.micro_offsets)]
+        z_p = self.cap_top + 0.032 if self.rim_lift_until is not None else self.z_press
+        g_press = np.array([self.cap_xy[0] + off[0], self.cap_xy[1] + off[1], z_p])
 
-        def _target_bumps():
-            if np.linalg.norm(self.target_xy - self.btn_xy) > 0.14:
-                return [Bump("target_zone", np.array([self.target_xy[0], self.target_xy[1], 0.02]),
-                             np.array([0.055, 0.055, 0.045]))]
-            return []
-
+        empty = lambda g: Workspace(g, radius=0.0, z_max=-1.0)
         return [
-            Stage("approach_above", g_above, [0.015, 0.015, 0.020], Workspace(g_above, 0.0, 0.0),
-                  _target_bumps(), prompt="move to the top of the button to prepare",
-                  gripper=-1.0, transit_z=0.22, floor_z=0.05),
-            Stage("approach_ready", g_ready, [0.012, 0.012, 0.012], Workspace(g_ready, 0.0, 0.0),
-                  [], prompt="move to the top of the button to prepare",
-                  gripper=-1.0, transit_z=self.z_above, floor_z=0.045),
-            Stage("hover_wait", g_ready, [0.010, 0.010, 0.010], Workspace(g_ready, 0.0, 0.0),
-                  [], prompt="remain static",
-                  gripper=-1.0, transit_z=self.z_above, floor_z=0.045),
-            Stage("press", g_press, [0.010, 0.010, 0.008], Workspace(g_press, 0.0, 0.0),
-                  [], prompt="press the button to stop the cube on the target",
-                  gripper=-1.0, transit_z=self.z_ready, floor_z=0.010),
-            Stage("retreat", g_retreat, [0.015, 0.015, 0.020], Workspace(g_retreat, 0.0, 0.0),
-                  [], prompt="press the button to stop the cube on the target",
-                  gripper=-1.0, transit_z=self.z_above + 0.04, floor_z=0.020),
+            Stage(
+                "approach_above", g_above, np.array([0.02, 0.02, 0.02]), empty(g_above),
+                self._fresh_bumps(), prompt="move to the top of the button to prepare",
+                gripper=-1.0, transit_z=0.22, floor_z=0.04,
+            ),
+            Stage(
+                "descend_ready", g_ready, np.array([0.012, 0.012, 0.015]), empty(g_ready),
+                [], prompt="move to the top of the button to prepare",
+                gripper=-1.0, transit_z=0.18, floor_z=self.z_ready - 0.005,
+            ),
+            Stage(
+                "wait_ready", g_ready, np.array([0.008, 0.008, 0.008]), empty(g_ready),
+                [], prompt="remain static",
+                gripper=-1.0, transit_z=0.18, floor_z=self.z_ready - 0.005,
+            ),
+            Stage(
+                "press", g_press, np.array([0.008, 0.008, 0.010]), empty(g_press),
+                [], prompt="press the button to stop the cube on the target",
+                gripper=-1.0, transit_z=0.15, floor_z=0.005,
+            ),
         ]
 
-    def _record_sheet_call(self, kind: str, ans):
-        if ans is not None and not getattr(ans, "cached", False):
-            self.ctx.calls.append({"kind": kind, "ok": bool(getattr(ans, "ok", False)),
-                                   "ids": getattr(ans, "ids", []), "confidence": getattr(ans, "confidence", ""),
-                                   "reason": getattr(ans, "reason", "")})
-
-    # ---- premise resolution ----
+    # ---- Premise rebuild & resolution
     def _rebuild(self, window, info):
-        if not self.allow_model or not window.frames:
+        if not window.frames:
             return None
-        self.triggers.append(f"premise_rebuild:{','.join(info.get('broken', []))}")
         _, o_last = window.frames[-1]
-        sc = _detect_scene(o_last, "front", h_min=0.005)
+        sc = pg.detect(pg.frame_from_obs(o_last, "front"))
         if not sc.objects:
             return None
-        broken = set(info.get("broken", []))
+        step_frames = window.frames
+        idxs = sorted(set(np.linspace(0, len(step_frames) - 1, min(4, len(step_frames)), dtype=int).tolist()))
+        keys = [(f"step {step_frames[i][0]}", step_frames[i][1].rgb) for i in idxs[:-1]]
         out = {}
-        if "cube_tracked" in broken:
-            q = (f"Instruction: {self.ctx.instruction!r}. Multiple or lost cubes were observed. "
-                 f"Which numbered object in the current frame is the moving cube that must be stopped on the target?")
-            keys = [("initial frame (t=0)", self.init_rgb)]
-            ans = self.sheet.ask(q, sc.objects, o_last.rgb, keys=keys, mark_keys=False,
-                                 n_answers=1, blends=0, crops=1)
-            self._record_sheet_call("rebuild:cube", ans)
-            if ans.ok:
+        for pname in info.get("broken", []):
+            if pname == "button_still_there":
+                q = "Which numbered candidate is the pressable button on the table?"
+            elif pname == "target_still_there":
+                q = "Which numbered candidate is the flat circular target ring on the table (ring color may vary)?"
+            elif pname == "cube_tracked":
+                q = "Which numbered candidate is the moving cube that must be stopped on the target?"
+            else:
+                continue
+            ans = self.sheet.ask(
+                q, sc.objects, o_last.rgb, keys=keys, mark_keys=False,
+                n_answers=1, blends=0, crops=1, tag=f"rebuild_{pname}",
+            )
+            if ans.ok and ans.ids:
                 ob = next((x for x in sc.objects if x.id == ans.ids[0]), None)
                 if ob is not None:
-                    out["cube_tracked"] = Resolution(True, {"xy": list(ob.xy)}, "model:answer_sheet")
-        if "target_present" in broken:
-            q = f"Instruction: {self.ctx.instruction!r}. Which numbered object is the flat circular target on the table?"
-            ans = self.sheet.ask(q, sc.objects, o_last.rgb, keys=[], n_answers=1, blends=0, crops=0)
-            self._record_sheet_call("rebuild:target", ans)
-            if ans.ok:
-                ob = next((x for x in sc.objects if x.id == ans.ids[0]), None)
-                if ob is not None:
-                    out["target_present"] = Resolution(True, {"xy": list(ob.xy), "top": float(ob.top),
-                                                              "r": float(np.sqrt(ob.area / np.pi))}, "model:answer_sheet")
-        if "button_present" in broken:
-            q = f"Instruction: {self.ctx.instruction!r}. Which numbered object is the push-button to press?"
-            ans = self.sheet.ask(q, sc.objects, o_last.rgb, keys=[], n_answers=1, blends=0, crops=0)
-            self._record_sheet_call("rebuild:button", ans)
-            if ans.ok:
-                ob = next((x for x in sc.objects if x.id == ans.ids[0]), None)
-                if ob is not None:
-                    out["button_present"] = Resolution(True, {"xy": list(ob.xy), "top": float(ob.top)},
-                                                       "model:answer_sheet")
+                    if pname == "button_still_there":
+                        Pw, _, _ = unproject_depth(o_last.depth, o_last.extrinsic, z_range=(self.table_z + 0.01, 0.1))
+                        cxy, ctop, _ = measure_button_cap(Pw, np.asarray(ob.xy), self.table_z)
+                        out[pname] = Resolution(True, {"cap_xy": cxy.tolist(), "cap_top": ctop}, "model")
+                    elif pname == "target_still_there":
+                        r = float(np.sqrt(max(ob.area, 1e-4) / math.pi))
+                        out[pname] = Resolution(True, {"tgt_xy": list(ob.xy), "tgt_top": float(ob.top), "tgt_radius": r}, "model")
+                    elif pname == "cube_tracked":
+                        out[pname] = Resolution(True, {"cube_xy": list(ob.xy)}, "model")
         return out or None
 
     def _resolved(self, name: str, r: Resolution):
-        if r.value is None:
-            return
-        if name == "target_present":
-            self.target_xy = np.asarray(r.value["xy"], dtype=float)
-            self.target_top = float(r.value.get("top", self.target_top))
-            self.target_r = float(r.value.get("r", self.target_r))
-            self.tracker.update_target(self.target_xy, self.target_top, self.target_r)
+        v = r.value if isinstance(r.value, dict) else {}
+        if name == "button_still_there" and "cap_xy" in v:
+            self.cap_xy = np.asarray(v["cap_xy"], dtype=float)
+            self.cap_top = float(v.get("cap_top", self.cap_top))
+            self.wrist_refined = False
             self._stages = self._make_stages()
+            if self.k >= 1 and not self.pressed:
+                self.k = 0
             self._changed = True
-        elif name == "button_present":
-            self.btn_xy = np.asarray(r.value["xy"], dtype=float)
-            self.btn_top = float(r.value.get("top", self.btn_top))
-            self.tracker.update_button(self.btn_xy)
-            self._wrist_refined = False
+        elif name == "target_still_there" and "tgt_xy" in v:
+            self.tgt_xy = np.asarray(v["tgt_xy"], dtype=float)
+            self.tgt_top = float(v.get("tgt_top", self.tgt_top))
+            self.tgt_radius = float(v.get("tgt_radius", self.tgt_radius))
+            self.target_missing = False
+            self.visits.set_target(self.tgt_xy, self.tgt_radius)
             self._stages = self._make_stages()
-            if self.k == 2:
-                self.k = 1
-            self._changed = True
-        elif name == "cube_tracked":
-            self.tracker.select_cube_near(np.asarray(r.value["xy"], dtype=float), self._step)
+        elif name == "cube_tracked" and "cube_xy" in v:
+            self.tracker.xy = np.asarray(v["cube_xy"], dtype=float)
+            self.tracker.unseen_streak = 0
 
-    # ---- runtime interface ----
+    # ---- Runtime interface
     def stage(self) -> Stage:
         return self._stages[min(self.k, len(self._stages) - 1)]
 
@@ -865,121 +1366,115 @@ class StopCubeField:
         return c
 
     def forced_plan(self, o):
-        """Channel-potential descent on field.py (empty policy workspace; press named with 'contact')."""
+        """Generate 1-step channel-potential descent via field.correction_path for exact 20Hz responsiveness."""
         st = self.stage()
-        if st.name == "approach_above":
-            pts, _ = correction_path(st, o.p, steps=4, max_step=self.approach_step, budget=0.12)
-            return {"name": "channel-potential approach above button", "points": pts, "grippers": [-1.0] * len(pts)}
-        if st.name == "approach_ready":
-            pts, _ = correction_path(st, o.p, steps=2, max_step=0.018, budget=0.05)
-            return {"name": "channel-potential descend to ready hover", "points": pts, "grippers": [-1.0] * len(pts)}
-        if st.name == "hover_wait":
+        if self.k == 0:
+            pts, _ = correction_path(st, o.p, steps=1, max_step=self.approach_step, budget=0.10)
+            return {"name": "approach channel descent", "points": pts, "grippers": [-1.0]}
+        if self.k == 1:
+            pts, _ = correction_path(st, o.p, steps=1, max_step=self.descend_step, budget=0.08)
+            return {"name": "descend ready channel", "points": pts, "grippers": [-1.0]}
+        if self.k == 2:
             pts, _ = correction_path(st, o.p, steps=1, max_step=0.008, budget=0.02)
-            return {"name": "channel-potential hover wait", "points": pts, "grippers": [-1.0]}
-        if st.name == "press":
-            pts, _ = correction_path(st, o.p, steps=6, max_step=self.press_step, budget=0.10)
-            return {"name": "channel-potential button press contact", "points": pts, "grippers": [-1.0] * len(pts)}
-        if st.name == "retreat":
-            pts, _ = correction_path(st, o.p, steps=6, max_step=0.018, budget=0.12)
-            return {"name": "channel-potential retreat after press", "points": pts, "grippers": [-1.0] * len(pts)}
-        return None
-
-    def _should_trigger_press(self, o) -> Optional[dict]:
-        """Check whether the cube is approaching target visit N and within dynamic press lead time."""
-        tr = self.tracker
-        if tr.visits != self.target_n - 1 or tr.in_visit:
-            return None
-        if tr.last_xy is None or len(tr.all_hist) < 3:
-            return None
-        d_btn_xy = float(np.linalg.norm(o.p[:2] - self.btn_xy))
-        if d_btn_xy > 0.026 or o.p[2] > self.z_ready + 0.055:
-            return None
-
-        extra_z = max(0.0, float(o.p[2]) - self.z_ready)
-        lead_steps = self.press_lead_base + extra_z / max(self.press_step, 0.008)
-
-        d_now = float(np.linalg.norm(tr.last_xy - self.target_xy))
-        if d_now <= min(0.018, self.target_r * 0.65):
-            v_now = tr.all_hist[-1] - tr.all_hist[-2]
-            v_close = float(np.dot(v_now, (self.target_xy - tr.last_xy) / max(d_now, 1e-6)))
-            if v_close > -0.005:
-                return {"mode": "emergency_in_zone", "tau": 0.0, "d_miss": d_now,
-                        "d_now": d_now, "lead": round(lead_steps, 2)}
-
-        hist = tr.obs_hist if tr.unseen_steps == 0 else tr.all_hist
-        tau, d_miss, model_name = predict_arrival(hist, self.target_xy, max_tau=max(8.0, lead_steps + 3.0))
-        miss_thresh = min(0.020, max(0.015, self.target_r * 0.65))
-        if tau is not None and d_miss <= miss_thresh and tau <= lead_steps + 0.30:
-            return {"mode": model_name, "tau": round(tau, 2), "d_miss": round(d_miss, 4),
-                    "d_now": round(d_now, 4), "lead": round(lead_steps, 2)}
-        return None
+            return {"name": "wait ready hold", "points": pts, "grippers": [-1.0]}
+        pts, _ = correction_path(st, o.p, steps=1, max_step=self.press_step, budget=0.08)
+        return {"name": "press channel descent", "points": pts, "grippers": [-1.0]}
 
     def update(self, o) -> list[str]:
-        self._step = o.step
         ev = []
+        step = int(o.step)
 
-        tinfo = self.tracker.step(o, o.step)
-        ev.extend(tinfo["events"])
-        self.monitor.update(o, o.step)
+        cube_xy, seen = self.tracker.update(o, step, btn_xy=self.cap_xy, tgt_top=self.tgt_top)
+        if self.tracker.last_source == "auto_switch_mover":
+            ev.append(f"switched off static distractor to moving cube at {cube_xy.round(3).tolist()}")
+        v_ev = self.visits.update(step, cube_xy)
+        if v_ev is not None:
+            ev.append(f"visit #{v_ev['visit']}/{self.target_n} (min_d={v_ev['min_d']:.3f}m, spd={self.tracker.speed*20:.2f}m/s)")
 
-        if self.k == 0:  # approach_above
-            d_xy = float(np.linalg.norm(o.p[:2] - self.btn_xy))
-            if d_xy <= 0.025 and o.p[2] <= self.z_above + 0.030:
-                if not self._wrist_refined and o.wrist_depth is not None and o.wrist_extrinsic is not None:
-                    ref = _refine_top_xy(o, self.plane, self.btn_xy, h_thresh=0.020, search_r=0.045, cam="wrist")
-                    if ref is not None:
-                        w_xy, w_top = ref
-                        if np.linalg.norm(w_xy - self.btn_xy) <= 0.025:
-                            self.btn_xy = w_xy
-                            if 0.018 <= w_top <= 0.060:
-                                self.btn_top = w_top
-                            self.tracker.update_button(self.btn_xy)
-                            self._stages = self._make_stages()
-                            ev.append(f"wrist refine btn={np.round(self.btn_xy,4).tolist()} top={self.btn_top:.3f}")
-                    self._wrist_refined = True
+        if not self.wrist_refined and not self.pressed and self.k in (0, 1, 2):
+            xy_err = float(np.linalg.norm(o.p[:2] - self.cap_xy))
+            if xy_err < 0.040 and 0.060 <= o.p[2] <= 0.165:
+                ref = refine_button_cap_wrist(o, self.cap_xy, self.cap_top)
+                if ref is not None:
+                    w_xy, w_top, wn = ref
+                    shift = float(np.linalg.norm(w_xy - self.cap_xy))
+                    self.cap_xy = w_xy
+                    self.cap_top = w_top
+                    self.wrist_refined = True
+                    self._stages = self._make_stages()
+                    ev.append(f"wrist cap refined: shift={shift*1000:.1f}mm top={w_top:.4f} (n={wn})")
+
+        if not self.pressed:
+            self.monitor.update(o, step)
+
+        xy_err = float(np.linalg.norm(o.p[:2] - self.cap_xy))
+        if self.k == 0:
+            # Urgent direct press if N=1/2 visit arrives right as arm centers above button
+            if xy_err < 0.018 and o.p[2] < 0.175 and o.finger < 0.025 and not self.target_missing:
+                extra_ticks = max(0.0, (o.p[2] - self.z_ready) / 0.018)
+                fire, pinfo = self.visits.should_press(self.tracker, lead_ticks=self.press_lead_ticks + extra_ticks)
+                if fire:
+                    self.k = 3
+                    self.pressed = True
+                    self.press_start_step = step
+                    self.press_trigger_info = pinfo
+                    self._changed = True
+                    ev.append(f"FIRE PRESS (urgent from approach) {pinfo}")
+                    return ev
+            if xy_err < 0.022 and o.p[2] < self.z_above + 0.025:
                 self.k = 1
                 self._changed = True
-                ev.append("approach_above done")
-
-        elif self.k == 1:  # approach_ready
-            d_xy = float(np.linalg.norm(o.p[:2] - self.btn_xy))
-            trig = self._should_trigger_press(o)
-            if trig is not None and not self.monitor.hold:
-                self.k = 3
-                self._press_steps = 0
-                self._press_trigger_info = dict(trig, step=o.step, visits=self.tracker.visits)
-                self._changed = True
-                ev.append(f"early trigger press ({trig})")
-            elif d_xy <= 0.020 and abs(o.p[2] - self.z_ready) <= 0.012:
+                ev.append(f"above button (xy_err={xy_err*1000:.1f}mm, z={o.p[2]:.3f})")
+        elif self.k == 1:
+            if xy_err < 0.020 and o.finger < 0.020 and not self.target_missing:
+                extra_ticks = max(0.0, (o.p[2] - self.z_ready) / 0.018)
+                fire, pinfo = self.visits.should_press(self.tracker, lead_ticks=self.press_lead_ticks + extra_ticks)
+                if fire:
+                    self.k = 3
+                    self.pressed = True
+                    self.press_start_step = step
+                    self.press_trigger_info = pinfo
+                    self._changed = True
+                    ev.append(f"FIRE PRESS (from descend_ready) {pinfo}")
+                    return ev
+            if xy_err < 0.012 and abs(o.p[2] - self.z_ready) < 0.010 and o.finger < 0.015:
                 self.k = 2
                 self._changed = True
-                ev.append(f"ready hover z={o.p[2]:.3f}")
-
-        elif self.k == 2:  # hover_wait
-            if not self.monitor.hold:
-                trig = self._should_trigger_press(o)
-                if trig is not None:
+                ev.append(f"ready at z={o.p[2]:.4f} (visits={len(self.visits.visits)}/{self.target_n})")
+        elif self.k == 2:
+            if not self.target_missing:
+                dz_extra = (o.p[2] - self.z_ready) / 0.018
+                fire, pinfo = self.visits.should_press(self.tracker, lead_ticks=max(1.5, self.press_lead_ticks + dz_extra))
+                if fire:
                     self.k = 3
-                    self._press_steps = 0
-                    self._press_trigger_info = dict(trig, step=o.step, visits=self.tracker.visits)
+                    self.pressed = True
+                    self.press_start_step = step
+                    self.press_trigger_info = pinfo
                     self._changed = True
-                    ev.append(f"TRIGGER press for visit #{self.target_n}: {trig}")
-                elif self.tracker.visits >= self.target_n:
-                    d_now = float(np.linalg.norm(self.tracker.last_xy - self.target_xy)) if self.tracker.last_xy is not None else 999.0
-                    if d_now <= max(0.055, self.target_r * 1.5):
-                        self.k = 3
-                        self._press_steps = 0
-                        self._press_trigger_info = {"mode": "late_catch", "step": o.step, "d_now": round(d_now, 4),
-                                                    "visits": self.tracker.visits}
-                        self._changed = True
-                        ev.append(f"late catch press d={d_now:.3f}")
-
-        elif self.k == 3:  # press
-            self._press_steps += 1
-            if o.p[2] <= self.btn_top - 0.002 or self._press_steps >= 8:
-                self.k = 4
+                    ev.append(f"FIRE PRESS {pinfo}")
+        elif self.k == 3:
+            # Rim-stall lift completion -> press back down at new micro-offset
+            if self.rim_lift_until is not None and step >= self.rim_lift_until:
+                self.rim_lift_until = None
+                self._stages = self._make_stages()
                 self._changed = True
-                ev.append(f"press bottom z={o.p[2]:.3f} after {self._press_steps} steps")
+                ev.append(f"rim recovery re-press #{self.press_micro_idx}")
+            elif self.press_start_step is not None and self.rim_lift_until is None:
+                # Only treat as a physical stall if downward z-motion actually stopped (|dz| < 2mm)
+                if self._prev_press_z is not None and abs(o.p[2] - self._prev_press_z) < 0.002:
+                    self._press_stall_ticks += 1
+                else:
+                    self._press_stall_ticks = 0
+                self._prev_press_z = float(o.p[2])
+                if self._press_stall_ticks >= 3 and self.tracker.speed > 0.003:
+                    self._press_stall_ticks = 0
+                    if self.press_micro_idx + 1 < len(self.micro_offsets):
+                        self.press_micro_idx += 1
+                        if o.p[2] > self.cap_top + 0.004:
+                            self.rim_lift_until = step + 2
+                        self._stages = self._make_stages()
+                        self._changed = True
+                        ev.append(f"press stall recovery: offset #{self.press_micro_idx} (eef_z={o.p[2]:.4f})")
 
         return ev
 
@@ -987,312 +1482,138 @@ class StopCubeField:
         return {
             "stage": self.stage().name,
             "target_n": self.target_n,
-            "visits": self.tracker.visits,
-            "visit_ts": self.tracker.visit_ts,
-            "btn_xy": np.round(self.btn_xy, 4).tolist(),
-            "btn_top": round(self.btn_top, 4),
-            "target_xy": np.round(self.target_xy, 4).tolist(),
-            "target_r": round(self.target_r, 4),
-            "press_trigger": self._press_trigger_info,
-            "occluded_steps": self.tracker.total_occluded,
-            "triggers": self.triggers,
-            "ladder": self.ladder.counts(),
-            "answer_sheet": self.sheet.stats(),
+            "visits_counted": len(self.visits.visits),
+            "visits": self.visits.visits,
+            "pressed": self.pressed,
+            "press_start_step": self.press_start_step,
+            "press_trigger": self.press_trigger_info,
+            "cap_xy": self.cap_xy.round(4).tolist(),
+            "cap_top": round(self.cap_top, 4),
+            "wrist_refined": self.wrist_refined,
+            "tgt_xy": self.tgt_xy.round(4).tolist(),
+            "tgt_radius": round(self.tgt_radius, 4),
+            "tracker_unseen_total": self.tracker.total_unseen,
+            "tracker_rgb_fallbacks": self.tracker.fallback_rgb_hits,
+            "switched_from_static": self.tracker.switched_from_static,
+            "vlm_compile": self.vlm_summary,
+            "sheet_stats": self.sheet.stats(),
+            "fallback_counts": self.ladder.counts(),
             "premises": self.monitor.ledger(),
         }
 
 
-# --------------------------------------------------------------------------- #
-# Entry point: build_plus(ctx)
-# --------------------------------------------------------------------------- #
-
-
-def _find_low_slice_targets(o, plane: np.ndarray, btn_xy: np.ndarray) -> list[pg.GeoObject]:
-    """Isolate flat target disc (5mm <= h <= 20mm) even when touching the button base or cube at t=0."""
-    world = pg.backproject(np.asarray(o.depth).squeeze(), o.extrinsic, None)
-    rgb = np.asarray(o.rgb)
-    fin = np.all(np.isfinite(world), axis=-1)
-    h = world[..., 2] - (plane[0] * world[..., 0] + plane[1] * world[..., 1] + plane[2])
-    # Mask out the button square base around its cap centre and any tall pixels (>21mm, cube/cap)
-    not_btn = (np.abs(world[..., 0] - btn_xy[0]) > 0.043) | (np.abs(world[..., 1] - btn_xy[1]) > 0.043)
-    tall = fin & (h > 0.021)
-    tall_dil = ndimage.binary_dilation(tall, iterations=2)
-    m = (fin & (world[..., 0] > X_RANGE[0]) & (world[..., 0] < X_RANGE[1])
-         & (world[..., 1] > Y_RANGE[0]) & (world[..., 1] < Y_RANGE[1])
-         & (h >= 0.005) & (h <= 0.0205) & not_btn & ~tall_dil)
-    if o.q is not None and len(np.asarray(o.q).ravel()) >= 7:
-        eef = np.concatenate([np.asarray(o.p, dtype=float), np.asarray(getattr(o, "rpy", np.zeros(3)), dtype=float)])
-        m = m & ~pg.robot_mask(world, np.asarray(o.q).ravel()[:7], eef, float(o.finger), 0.015)
-    m = ndimage.binary_opening(m, iterations=1)
-    lbl, n = ndimage.label(m, structure=np.ones((3, 3)))
-    out = []
-    oid = 80
-    for i in range(1, n + 1):
-        mi = lbl == i
-        cnt = int(mi.sum())
-        if cnt < 25:
-            continue
-        pts = world[mi]
-        hi = h[mi]
-        xy = pts[:, :2].mean(axis=0)
-        span = pts[:, :2].max(axis=0) - pts[:, :2].min(axis=0)
-        area = float(span[0] * span[1]) * 0.785
-        if not (5.0 <= area * 1e4 <= 140.0):
-            continue
-        ys, xs = np.where(mi)
-        oid += 1
-        out.append(pg.GeoObject(
-            id=oid, xy=xy.tolist(), top=float(np.percentile(hi, 90)), area=area,
-            length=float(max(span)), width=float(min(span)), yaw=0.0,
-            shape="round", kind="object",
-            n_cells=cnt, pixel=[float(xs.mean()), float(ys.mean())],
-            bbox=[int(xs.min()), int(ys.min()), int(xs.max()), int(ys.max())],
-            n_pixels=cnt,
-            colour={"name": "unknown", "rgb": np.median(rgb[mi], axis=0).astype(int).tolist()},
-            edge=False,
-        ))
-    return out
-
-
-def _find_rgb_target_candidates(o, plane: np.ndarray, exclude_xys: list[np.ndarray]) -> list[pg.GeoObject]:
-    """Fallback visual disc candidates when a target is completely flat (top < 3.5mm) and missed by depth."""
-    rgb = np.asarray(o.rgb)
-    world = pg.backproject(np.asarray(o.depth).squeeze(), o.extrinsic, None)
-    fin = np.all(np.isfinite(world), axis=-1)
-    h = world[..., 2] - (plane[0] * world[..., 0] + plane[1] * world[..., 1] + plane[2])
-    tab = (fin & (np.abs(h) < 0.010)
-           & (world[..., 0] > -0.35) & (world[..., 0] < 0.30)
-           & (world[..., 1] > -0.35) & (world[..., 1] < 0.35))
-    if int(tab.sum()) < 200:
-        return []
-    tab_rgb = rgb[tab].astype(float)
-    med = np.median(tab_rgb, axis=0)
-    mad = np.maximum(np.median(np.abs(tab_rgb - med), axis=0), 8.0)
-    diff = np.sqrt(np.sum(((rgb.astype(float) - med) / (mad * 2.5)) ** 2, axis=-1))
-    m = tab & (diff > 2.2)
-    m = ndimage.binary_opening(m, iterations=1)
-    lbl, n = ndimage.label(m, structure=np.ones((3, 3)))
-    out = []
-    oid = 100
-    for i in range(1, n + 1):
-        mi = lbl == i
-        cnt = int(mi.sum())
-        if cnt < 25:
-            continue
-        pts = world[mi]
-        xy = pts[:, :2].mean(axis=0)
-        if any(np.linalg.norm(xy - ex) < 0.05 for ex in exclude_xys):
-            continue
-        ys, xs = np.where(mi)
-        span = pts[:, :2].max(axis=0) - pts[:, :2].min(axis=0)
-        area = float(span[0] * span[1]) * 0.785
-        if not (4.0 <= area * 1e4 <= 150.0):
-            continue
-        oid += 1
-        out.append(pg.GeoObject(
-            id=oid, xy=xy.tolist(), top=0.005, area=area,
-            length=float(max(span)), width=float(min(span)), yaw=0.0,
-            shape="round", kind="object",
-            n_cells=cnt, pixel=[float(xs.mean()), float(ys.mean())],
-            bbox=[int(xs.min()), int(ys.min()), int(xs.max()), int(ys.max())],
-            n_pixels=cnt,
-            colour={"name": "unknown", "rgb": np.median(rgb[mi], axis=0).astype(int).tolist()},
-            edge=False,
-        ))
-    return out
-
-
-def _pick_from_decision(d, cands: list[pg.GeoObject]):
-    """Resolve FallbackLadder decision (model returns [id], evidence/heuristic returns GeoObject)."""
-    if d.value is None:
-        return None
-    if d.route == "model" and isinstance(d.value, (list, tuple)) and d.value:
-        cid = d.value[0]
-        return next((x for x in cands if x.id == cid), None)
-    return d.value
-
-
-def build_plus(ctx):
-    """Compile initial scene geometry, self-check evidence, call model only when uncertain, return StopCubeField."""
-    variant = _active_variant(ctx)
-    allow_model = variant not in ("no_model", "nomodel", "no_vlm")
+# ---------------------------------------------------------------------------------------------------------
+# Entrypoint: build_plus(ctx)
+# ---------------------------------------------------------------------------------------------------------
+def build_plus(ctx) -> StopCubeField:
+    """Compile StopCube scene at t=0 (before step 0): geometry-first + proactive high-effort VLM cross-check."""
     o0 = ctx.episode.obs
-    log = ctx.log
-    triggers = []
+    inst_info = parse_stop_instruction(ctx.instruction)
+    fr0 = pg.frame_from_obs(o0, "front")
+    sc0 = pg.detect(fr0)
+    table_z = float(sc0.plane[2]) if hasattr(sc0, "plane") and len(sc0.plane) >= 3 else 0.0
+    Pw0, _, _ = unproject_depth(o0.depth, o0.extrinsic, z_range=(table_z + 0.004, table_z + 0.12))
+    geo = classify_scene_geo(sc0, Pw0, inst_info)
 
-    sheet = asr.AnswerSheet(
-        max_calls=int(ctx.max_calls),
-        max_seconds=360,
-        timeout=100,
-        retries=0,
-        cache_dir=ctx.out / "looks",
-        log=log,
-    )
-    ladder = pr.FallbackLadder(log=log)
+    ev_scene = ec.scene_ok(sc0, lo=2, hi=8)
+    geo_complete = geo["button"] is not None and geo["target"] is not None and geo["cube"] is not None
+    need_vlm = bool(ctx.opts.get("proactive_vlm", True)) or (not geo_complete) or (not inst_info["canonical"]) or (len(sc0.objects) != 3)
 
-    def _ask_sheet(kind: str, q: str, cands: list[pg.GeoObject], hint: str = ""):
-        if not allow_model or not cands:
-            return None
-        ans = sheet.ask(q, cands, o0.rgb, keys=[], hint=hint, n_answers=1, blends=0, crops=0)
-        if not ans.cached:
-            ctx.calls.append({"kind": kind, "ok": bool(ans.ok), "ids": ans.ids,
-                              "confidence": ans.confidence, "reason": ans.reason})
-        return ans
+    ladder = pr.FallbackLadder(log=ctx.log)
+    vlm_ans = None
+    if need_vlm:
+        vlm_ans = compile_stopcube_vlm(
+            o0.rgb, sc0.objects, ctx.instruction, ctx.skill, ctx.out, ctx.calls, ctx.log,
+            effort=str(ctx.opts.get("vlm_effort", "high")),
+            timeout=int(ctx.opts.get("vlm_timeout", 110)),
+            max_calls=ctx.max_calls,
+        )
 
-    # 1. Parse instruction
-    parsed = parse_stop_instruction(ctx.instruction)
-    target_n = parsed["target_n"]
-    req_colours = parsed["colours"]
+    by_id = {ob.id: ob for ob in sc0.objects}
+    vlm_used = False
+    target_n = inst_info["visit_count"]
+    button_ob, target_ob, cube_ob = geo["button"], geo["target"], geo["cube"]
 
-    # 2. Geometry-first detection on front view
-    sc0 = _detect_scene(o0, "front", h_min=0.006, white_balance=True)
-    plane = sc0.plane
+    if isinstance(vlm_ans, dict):
+        v_n = vlm_ans.get("visit_count")
+        # Decouple text visit_count from visual-overlap uncertainty!
+        if isinstance(v_n, int) and v_n >= 1:
+            if vlm_ans.get("confident") is True or target_n is None or not inst_info["canonical"]:
+                if target_n is not None and target_n != v_n and ctx.log:
+                    ctx.log(f"WARN: regex N={target_n} vs VLM N={v_n}; using VLM N={v_n}")
+                target_n = v_n
+                vlm_used = True
 
-    low_objs = [ob for ob in sc0.objects if 0.005 <= ob.top <= 0.022 and 4.0 <= ob.area * 1e4 <= 140.0]
-    if not low_objs:
-        sc_low = _detect_scene(o0, "front", h_min=0.0035, white_balance=True)
-        low_objs = [ob for ob in sc_low.objects if 0.0035 <= ob.top <= 0.022 and 4.0 <= ob.area * 1e4 <= 140.0]
-        if low_objs:
-            sc0 = sc_low
-            plane = sc0.plane
+        # Object binding fusion (accept if confident OR all 3 distinct valid candidates agree with geometry sanity)
+        vb = by_id.get(vlm_ans.get("button_id"))
+        vt = by_id.get(vlm_ans.get("target_id"))
+        vc = by_id.get(vlm_ans.get("cube_id"))
+        distinct_valid = (
+            vb is not None and vt is not None and vc is not None
+            and len({vb.id, vt.id, vc.id}) == 3
+        )
+        if vlm_ans.get("confident") is True or distinct_valid:
+            if vb is not None and vb.top >= 0.018:
+                button_ob = vb
+                vlm_used = True
+            if vt is not None and vt.top <= 0.025 and (button_ob is None or vt.id != button_ob.id):
+                target_ob = vt
+                vlm_used = True
+            if vc is not None and (button_ob is None or vc.id != button_ob.id) and (target_ob is None or vc.id != target_ob.id):
+                cube_ob = vc
+                vlm_used = True
 
-    hi_objs = [ob for ob in sc0.objects if ob.top > 0.022 and ob.area * 1e4 >= 4.0]
-    btn_cands = [ob for ob in hi_objs if ob.area * 1e4 >= 28.0]
-    if not btn_cands:
-        btn_cands = list(hi_objs)
+    if target_n is None:
+        target_n = 2
+        if ctx.log:
+            ctx.log("WARN: visit_count unresolved; defaulting to N=2")
 
-    flat_cands = []
-    if not low_objs:
-        flat_cands = _find_rgb_target_candidates(o0, plane, [np.asarray(b.xy) for b in hi_objs])
-        triggers.append("flat_target_depth_miss")
+    if button_ob is None:
+        raise RuntimeError(f"StopCube build_plus: no button detected at t=0 (objects={len(sc0.objects)}, ev={ev_scene})")
 
-    # 3. Evidence self-checks
-    ev_n = ec.Evidence(target_n, (target_n is not None, [] if target_n is not None else ["target_n unparsed"]))
-    ev_btn = ec.Evidence(
-        btn_cands[0] if len(btn_cands) == 1 else None,
-        ec.count_plausible(len(btn_cands), expected=1, tol=0, what="buttons"),
-        ec.colours_found(btn_cands, [req_colours["button"]]) if "button" in req_colours else (True, []),
-    )
-    ev_tgt = ec.Evidence(
-        low_objs[0] if len(low_objs) == 1 else None,
-        ec.count_plausible(len(low_objs), expected=1, tol=0, what="targets"),
-        ec.colours_found(low_objs, [req_colours["target"]]) if "target" in req_colours else (True, []),
-    )
-
-    # 3a. Resolve target_n via compile model call if regex failed
-    if ev_n.uncertain:
-        triggers.append("unparsed_target_n")
-        if allow_model and ctx.skill is not None:
-            ans = ctx.compile(retries=0)
-            if ans and isinstance(ans.get("target_visit_n"), int) and 1 <= ans["target_visit_n"] <= 50:
-                target_n = int(ans["target_visit_n"])
-                log(f"build_plus: model parsed target_n={target_n}")
-        if target_n is None:
-            target_n = 3
-
-    # 3b. Resolve button via FallbackLadder (evidence -> model -> heuristic)
-    btn_heur = max(hi_objs, key=lambda ob: ob.area) if hi_objs else None
-    if ev_btn.uncertain:
-        triggers.append(f"uncertain_button:{';'.join(ev_btn.reasons)}")
-
-    d_btn = ladder.decide(
-        "button", needs_memory=False, evidence=ev_btn,
-        ask=(lambda: _ask_sheet("compile:button",
-                                f"Instruction: {ctx.instruction!r}. Which numbered object is the push-button to press?",
-                                sc0.objects, hint=str(btn_heur.id) if btn_heur is not None else ""))
-        if allow_model else None,
-        heuristic=(lambda: btn_heur) if btn_heur is not None else None,
-    )
-    btn_obj = _pick_from_decision(d_btn, sc0.objects)
-    if btn_obj is None:
-        raise RuntimeError(f"StopCube: no button detected ({d_btn.reasons})")
-
-    btn_xy = np.asarray(btn_obj.xy, dtype=float)
-    btn_top = float(btn_obj.top)
-    ref_btn = _refine_top_xy(o0, plane, btn_xy, h_thresh=max(0.018, btn_top - 0.012), search_r=0.055, cam="front")
-    if ref_btn is not None:
-        btn_xy, btn_top = ref_btn
-
-    # If target merged with button base or cube at t=0 (e.g. touching button), separate it via low height slice!
-    if not low_objs:
-        sliced_low = _find_low_slice_targets(o0, plane, btn_xy)
-        if sliced_low:
-            low_objs = sliced_low
-            flat_cands = []
-            triggers = [t for t in triggers if t != "flat_target_depth_miss"]
-            ev_tgt = ec.Evidence(
-                low_objs[0] if len(low_objs) == 1 else None,
-                ec.count_plausible(len(low_objs), expected=1, tol=0, what="targets"),
-                ec.colours_found(low_objs, [req_colours["target"]]) if "target" in req_colours else (True, []),
-            )
-
-    # 3c. Resolve target via FallbackLadder (evidence -> model -> heuristic)
-    tgt_pool = low_objs if low_objs else flat_cands
-    tgt_cands_all = list(sc0.objects) + [
-        c for c in flat_cands
-        if all(np.linalg.norm(np.asarray(c.xy) - np.asarray(x.xy)) > 0.04 for x in sc0.objects)
-    ]
-    # Heuristic picks largest-area low candidate (or flat RGB candidate if depth missed)
-    tgt_heur = max(tgt_pool, key=lambda ob: ob.area) if tgt_pool else None
-    if ev_tgt.uncertain:
-        triggers.append(f"uncertain_target:{';'.join(ev_tgt.reasons)}")
-
-    d_tgt = ladder.decide(
-        "target", needs_memory=False, evidence=ev_tgt,
-        ask=(lambda: _ask_sheet(
-            "compile:target",
-            f"Instruction: {ctx.instruction!r}. Which numbered object is the flat circular bullseye target on the table?",
-            tgt_cands_all, hint=str(tgt_heur.id) if tgt_heur is not None else ""))
-        if allow_model else None,
-        heuristic=(lambda: tgt_heur) if tgt_heur is not None else None,
-    )
-    tgt_obj = _pick_from_decision(d_tgt, tgt_cands_all)
-    if tgt_obj is None:
-        raise RuntimeError(f"StopCube: no target detected ({d_tgt.reasons})")
-    target_xy = np.asarray(tgt_obj.xy, dtype=float)
-    target_top = float(tgt_obj.top)
-    target_r = float(np.clip(np.sqrt(tgt_obj.area / np.pi), 0.020, 0.060))
-
-    # 3d. Initial cube candidate (dynamically verified by motion on steps 1..6!)
-    cube_cands = [ob for ob in hi_objs if np.linalg.norm(np.asarray(ob.xy) - btn_xy) > 0.055]
-    init_cube_xy = None
-    cube_top = 0.030
-    if len(cube_cands) == 1:
-        c0 = cube_cands[0]
-        ref_c = _refine_top_xy(o0, plane, np.asarray(c0.xy), h_thresh=max(0.014, target_top + 0.005), search_r=0.055, cam="front")
-        if ref_c is not None:
-            init_cube_xy, cube_top = ref_c
+    cap_xy, cap_top, cap_npts = measure_button_cap(Pw0, np.asarray(button_ob.xy), table_z)
+    if target_ob is not None:
+        tgt_xy = np.asarray(target_ob.xy, dtype=float)
+        tgt_top = float(target_ob.top)
+        tgt_radius = float(np.clip(np.sqrt(max(target_ob.area, 1e-4) / math.pi), 0.015, 0.055))
+        target_missing = False
+    else:
+        cube_ref = np.asarray(cube_ob.xy, dtype=float) if cube_ob is not None else None
+        fb_tgt = find_target_masked_depth(Pw0, cap_xy, cube_ref, table_z)
+        if fb_tgt is not None:
+            tgt_xy, tgt_top, tgt_radius = fb_tgt
+            target_missing = False
+            if ctx.log:
+                ctx.log(f"target separated from button/cube via masked depth: xy={tgt_xy.round(4).tolist()} r={tgt_radius:.4f}")
         else:
-            init_cube_xy, cube_top = np.asarray(c0.xy, dtype=float), float(c0.top)
-    elif len(cube_cands) > 1:
-        if "cube" in req_colours:
-            triggers.append(f"multi_cube_with_colour:{req_colours['cube']}")
-            ev_cube = ec.Evidence(None, ec.count_plausible(len(cube_cands), expected=1, tol=0, what="cubes"))
-            d_cube = ladder.decide(
-                "cube", needs_memory=False, evidence=ev_cube,
-                ask=(lambda: _ask_sheet("compile:cube",
-                                        f"Instruction: {ctx.instruction!r}. Which numbered object is the cube to stop on the target?",
-                                        sc0.objects))
-                if allow_model else None,
-                heuristic=lambda: cube_cands[0],
-            )
-            c_obj = _pick_from_decision(d_cube, sc0.objects)
-            if c_obj is not None:
-                init_cube_xy = np.asarray(c_obj.xy, dtype=float)
-                cube_top = float(c_obj.top)
-        else:
-            init_cube_xy = None
-            cube_top = float(np.median([c.top for c in cube_cands]))
+            tgt_xy = cube_ref if cube_ref is not None else np.array([0.0, 0.0])
+            tgt_top = table_z + 0.015
+            tgt_radius = 0.032
+            target_missing = True
 
-    log(f"build_plus StopCube: N={target_n} btn={np.round(btn_xy,4).tolist()} (top={btn_top:.3f}) "
-        f"target={np.round(target_xy,4).tolist()} (top={target_top:.3f}, r={target_r:.3f}) "
-        f"init_cube={None if init_cube_xy is None else np.round(init_cube_xy,4).tolist()} "
-        f"triggers={triggers} ladder={ladder.counts()} variant={variant}")
+    if cube_ob is not None:
+        cube_xy = np.asarray(cube_ob.xy, dtype=float)
+        cube_top = float(cube_ob.top)
+        cube_rgb_hint = np.asarray(cube_ob.colour.get("rgb", [128, 128, 128]), dtype=float)
+    else:
+        cube_xy = tgt_xy.copy()
+        cube_top = table_z + 0.031
+        cube_rgb_hint = None
 
+    vlm_summary = {
+        "ran": vlm_ans is not None,
+        "used": vlm_used,
+        "confident": bool(vlm_ans.get("confident")) if isinstance(vlm_ans, dict) else False,
+        "geo_ok": geo_complete,
+        "scene_ev": ev_scene,
+        "n_objects_t0": len(sc0.objects),
+        "cap_npts": cap_npts,
+        "inst_canonical": inst_info["canonical"],
+    }
     return StopCubeField(
-        ctx=ctx, target_n=target_n, btn_xy=btn_xy, btn_top=btn_top,
-        target_xy=target_xy, target_top=target_top, target_r=target_r,
-        init_cube_xy=init_cube_xy, cube_top=cube_top, plane=plane,
-        sheet=sheet, ladder=ladder, init_rgb=o0.rgb, triggers=triggers,
-        allow_model=allow_model,
+        ctx=ctx, target_n=target_n, cap_xy=cap_xy, cap_top=cap_top,
+        tgt_xy=tgt_xy, tgt_top=tgt_top, tgt_radius=tgt_radius,
+        cube_xy=cube_xy, cube_top=cube_top, table_z=table_z,
+        bg_rgb=o0.rgb, inst_info=inst_info, cube_rgb_hint=cube_rgb_hint,
+        target_missing=target_missing, vlm_summary=vlm_summary, ladder=ladder,
     )

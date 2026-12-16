@@ -1,17 +1,17 @@
-# COMPASS2 Meta Skill & Base Framework (`compass2-meta-v3` + `compass2-base-v2`)
+# COMPASS2 Meta Skill & Base Framework (`compass2-meta-v4-high` + `compass2-base-v2`)
 
-This directory packages the **task-agnostic development inputs** used in the clean COMPASS2 agentic run
-(`clean-r10-v1`, study `compass2-clean-r10`), so anyone can reproduce or run the open agentic development phase on
+This directory packages the **task-agnostic development inputs** used in the COMPASS2-High agentic run
+(`compass2-high-v1`, study `compass2-high-v4-r10`), so anyone can reproduce or run the open agentic development phase on
 any RoboMME-Plus task from scratch.
 
 > **Immutability note:** Adding `meta/` does **not** alter `programs/`, `MANIFEST.json`, or the frozen release tag
-> `clean-r10-v1` (`687a755`). All 16 frozen task programs remain byte-identical to their audited commits.
+> `compass2-high-v1` (see `MANIFEST.json`). All 16 frozen task programs remain byte-identical to their audited commits.
 
 ## Contents
 
 | Path | Description |
 | --- | --- |
-| `meta/SKILL.md` | Portable, path-normalized version of the exact `compass2-meta-v3` meta skill (383 lines in the original run; verbatim rules, 4 shared mechanisms, milestones M0–M7, and general lessons). The unnormalized run copy is archived verbatim inside the `clean-r10-v1` development-logs tarball. |
+| `meta/SKILL.md` | Portable, path-normalized version of the exact `compass2-meta-v4-high` meta skill (verbatim rules, 4 shared mechanisms, milestones M0–M7, and general lessons). The unnormalized run copy is archived verbatim inside the `compass2-high-v1` development-logs tarball. |
 | `meta/brief_template.md` | Task-agnostic per-task brief template given to each developing coding agent (only `<Task>`, `<abbr>`, and workspace paths are substituted per task). |
 | `meta/base_code/` | Clean snapshot of the task-agnostic base framework (`compass2-base-v2`, git commit `6cc7b8fc167a646d1241c30a231f25309021db33`) with an empty task registry (`sim/robomme/tasks/registry.py`) and task template (`sim/robomme/tasks/template.py`). All runtime Python files are untouched; only local host paths in `README.md`, `run_suite.sh`, and `SHARED.md` were replaced with portable placeholders. |
 
@@ -63,6 +63,6 @@ Provide the coding agent with:
 1. `meta/SKILL.md` (the task-agnostic meta skill), and
 2. `meta/brief_template.md` instantiated with `<Task>`, `<abbr>`, and `$DEV_DIR`.
 
-The agent follows milestones **M0–M7** (orient on docs -> study released demos -> reproduce on original RoboMME -> design field, premises, and evidence checks -> configure selective VLM compile/rebuild/look-and-answer calls -> validate on synthetic injection/stress suites -> spend counted Plus training starts sparingly -> freeze `<abbr>-c3-final` with `work/FINAL.md`).
+The agent follows milestones **M0–M7** (orient on docs -> study released demos -> reproduce on original RoboMME -> design field, premises, and evidence checks -> configure selective VLM compile/rebuild/look-and-answer calls -> validate on synthetic injection/stress suites -> spend counted Plus training starts sparingly -> freeze `<abbr>-c5-final` with `work/FINAL.md`).
 
 Once frozen, the resulting `code/` tree plugs directly into `programs/<Task>/` and can be evaluated on all 50 held-out Plus test episodes via `compass2_plus/eval_plus.py` (see the root [README.md](../README.md#evaluate)).

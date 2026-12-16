@@ -1,38 +1,38 @@
-# BinFill fine skill (Compass2)
+# BinFill fine skill (COMPASS2-High)
 
-## Entry point
-- CLI: `plus_run.py --task BinFill --seed <seed> --revision <commit> --out <dir>`
-- Registry entry: `tasks.binfill_plus:SPEC` in `sim/robomme/tasks/registry.py`
-- Offline original-RoboMME harness: `tools/fake_plus/fake_plus_sim.py <ep> <out> 1300 --task BinFill [--inject '<json>']`
+## Entry Point & Registry
+- Runner: `sim/robomme/plus_run.py --task BinFill --seed <seed> --revision <commit> --out <out_dir>`
+- Registry entry: `sim/robomme/tasks/registry.py` (`"tasks.binfill_plus"`) -> `tasks.binfill_plus:SPEC`
+- Implementation:
+  - `sim/robomme/tasks/binfill_perception.py`: geometry-first scene fitting (table plane, raised conveyor belt detection, hollow-cavity bin & stepped-cap button localization, belt-plane-subtracted cube detection, white-balanced dim-safe 7-color HSV classification, multi-frame moving-cube tracker with global velocity estimator, wrist held-cube color verification, and wrist top-down fixture refinement).
+  - `sim/robomme/tasks/binfill_plus.py`: `BinFillField`, premises, high-effort VLM verification/fallbacks, stage machine, and `build_plus(ctx)`.
+  - `sim/robomme/tools/binfill/`: `analyze_demos.py`, `dissect_physics.py`, `test_plus_demos.py` (Gate A), `test_vlm_offline.py` (M4), `inject.py` (Gate B adversarial injector), `stress_v1.txt`.
 
-## Task & Observed Plus Patterns
-- **Goal**: collect exact requested counts of specified cube colour(s) into the open bin, then press the stop button. Order of colours does not matter; dropping a wrong colour / excess cube or pressing the button early fails. No conditioning video (`video_len = 0`).
-- **Plus patterns observed across the 3 released demos (as general patterns)**:
-  1. **Dynamic cube spawning on static tabletop + perceptual variation** (seen in easy demo: `light_dim`, cubes spawn dynamically onto the table over time).
-  2. **Raised moving conveyor belt** (seen in medium and hard demos): wide raised grey striped surface (`top ~ 0.015 m`) that merges with cubes under default `plus_geo(h_min=0.006)`. Segmented by detecting the `large` belt at step 0 and running `plus_geo(h_min=belt_z + 0.012, expected_area=0.0020, white_balance=True)`.
-  3. **Moving cubes of unknown direction/speed + dense distractor colours**: cubes spawn continuously and ride across the belt at varied speeds; velocity `(vx, vy)` is estimated online from the rolling median of matched displacements across all belt cubes. Target cubes are scarce and leave the belt; target selection uses intercept travel-time budgets and scarcity/deadline priority.
-  4. **Relocated and re-styled fixtures**: bin and stop button may sit behind the belt in arbitrary left/right corners, and the bin may be tan/cardboard rather than grey. Distinguished geometry-first by interior depth cavity (`depth_dip`) + lighting-invariant relative interior darkness (`rel_dark`) + footprint size.
+## Official Task & Observed Plus Patterns
+- **Goal**: Put the specified counts of target-color cubes into the bin, then press the stop button.
+- **No conditioning video** (`video_len = 0`).
+- **Two scene topologies**:
+  1. **Table-only** (original RoboMME & Plus easy): cubes sit on the table (`z_table ~ 0.0015 m`), optionally spawning dynamically over steps 50–250, under normal or dim/tinted lighting (`light_dim`).
+  2. **Moving conveyor belt** (Plus medium & hard): a large flat raised striped belt (`z_belt ~ 0.016 m`, `area ~ 2000 cm^2`) carries cubes continuously at constant velocity (`~0.05–0.065 m/s`, measured online without hardcoding direction or speed) amid dense 7-color distractors (`red, orange, yellow, green, cyan, blue, purple`). Target colors can be scarce; color order is flexible. Bin and button sit behind the belt near the robot base.
+- **Irreversible rules**: cubes dropped into the bin vanish (internal count tracking is mandatory); dropping a wrong-color cube or pressing the button early/with wrong counts fails immediately.
 
-## Design
-- **Perception (`tasks/binfill_plus.py`)**:
-  - `detect_fixtures`: geometry-first `plus_geo(..., white_balance=True)` with `depth_dip`, `rel_dark`, size, and low-saturation filtering; verified with `evidence_check.count_plausible` and `evidence_check.unambiguous`. Ambiguous or incomplete fixture detection triggers `answer_sheet.ask` (budgeted).
-  - `CubeTracker`: multi-cube colour-strict nearest-neighbour tracker with online belt velocity `(vx, vy)`, active-grasp occlusion protection (`protected_tid`), and immediate deletion of picked tracks.
-  - `classify_held_wrist`: verifies the grasped cube's colour between the fingers in the wrist camera (`ROI [150:256, 60:196]`, close depth `20..140 mm`) after lifting above `base_z + 0.125 m`.
-- **Stages (fresh `Bump` objects built per stage; contact stays with policy for every grasp)**:
-  1. `wait_ready`: channel-potential hold at unoccluded ready pose (open gripper) while waiting for target cubes to spawn or enter the belt.
-  2. `pick_<color>`: tracks static or velocity-led moving target with button/neighbour bumps and stage prompts (`"pick up the <color> cube"`, rotating to `"pick up the first <color> cube"` / `"pick up the cube"` on retries or rejections). Uses bounded hover recovery / conveyor intercept guidance (`pregrasp_track_open` / `pregrasp_descent_open`, open gripper `+1.0` only) and finger-jammed un-stick retreat + approach offsets (`FailureCounter`).
-  3. `lift`: locks grasp after 3 stable steps (`0.010 <= finger <= 0.030`), lifts above evaluator pickup height, and verifies held colour in the wrist camera.
-  4. `place_in_bin`: guides held cube to bin center (`z ~ 0.178–0.195 m`) with gripper kept closed while away from bin; channel-potential transport/release fallback over unfamiliar bins or bounded hover.
-  5. `discard_wrong`: if wrist check confidently detects an unneeded colour, releases safely away from bin and button without incrementing delivered counts.
-  6. `press_button`: only entered once `delivered == required` for all colours; policy press with channel-potential `contact: press button` fallback and offset retries.
-- **Premises (`tasks/premises.py`)**:
-  - `TargetCubeValidPremise`: checks tracked target remains visible and reachable (never breaks while gripper is actively low/closing/holding); resolves locally by re-selecting best cube.
-  - `FixturesValidPremise`: checks bin and button remain physically present in front depth; resolves via `detect_fixtures` (geometry first, then `answer_sheet` rebuild on uncertainty).
-- **Model-call triggers & budget**:
-  - `AnswerSheet(max_calls=6, max_seconds=260, timeout=100, retries=0)`.
-  - Triggered only when initial/rebuilt fixture evidence fails `evidence_check` or repeated button presses fail. Zero calls when geometry/colour evidence is unambiguous.
-
-## Files
-- `compile_prompt.md`, `compiled.schema.json`, `compile.json`: compile call spec.
-- `rebuild/compile_prompt.md`, `rebuild/compiled.schema.json`, `rebuild/compile.json`: premise rebuild spec.
-- `opts.json`: default options (`max_model_calls: 6`, `reserve_steps: 140`).
+## Architecture
+- **Perception (`binfill_perception.py`)**:
+  - Robot-masked depth back-projection; belt slab detected by dominant flat height peak (`|z - z_pk| < 5 mm` + opening) without bridging nearby fixtures.
+  - Cubes detected above local support surface (`z_belt` inside belt, `z_table` outside) on a **6 mm 8-connected XY grid** matching the front camera's back-row pixel pitch so far-row rotated cubes stay single unfragmented components without X-centroid bias; touching blobs split via erosion-watershed / SVD.
+  - Cube top-face orientation estimated in `[-pi/4, +pi/4)` via minimum-area bounding box (`estimate_square_yaw`) with `yaw_valid` guard (`top_pts >= 16, area >= 11 cm^2`) and circular modulo-`pi/2` track smoothing (`best_yaw`).
+  - Bin and button separated by 3D cavity signature (`z_rim - z_in > 0` hollow dark cavity vs `< 0` solid raised cap) using top-rim midpoint and top-down wrist refinement (`2–6 mm`).
+- **Stages (`binfill_plus.py` + `field.py`)**:
+  - `WAIT`: unobstructed ready hover pose (upstream of belt on moving scenes) via channel-potential `correction_path`; VLM color rescue if stuck waiting while cubes are present.
+  - `APPROACH`: channel-potential `correction_path` (empty `W_k`, open gripper) moving to static target or predictive moving-belt intercept (`p_now + v * lead_steps`, `lead` rotating `8.5 -> 10.0 -> 7.0` steps, `z_aim = z_top + 0.026 m`), aligning `episode.home_quat` yaw to `target_yaw` so rotated cubes appear axis-aligned to `pi0.5`, dynamically replanning every 4 steps on moving scenes with clipped non-target bumps.
+  - `GRASP`: frozen `pi0.5` has **100% control of contact grasp closure** inside tight `Workspace W_k` (tight `z_max` rejects upward bailouts; fresh non-target bumps protect bin & button; active descents are never interrupted; fast abort on repeated upward bailouts or missed moving-belt descents; bounded open-gripper hover rescue).
+  - `LIFT_VERIFY`: channel-potential lift (`gripper = -1`, restoring `orig_home_quat`) with slip detection and tightened **wrist held-cube color verification** (`v in [0.78..0.99], u in [0.36..0.64]`, `>= 3` elevated votes, plus high-effort VLM on low margin/tinted/unknown). Wrong-color grasps are diverted to `REJECT_MOVE` / `REJECT_DROP` far from bin & button instead of poisoning the bin.
+  - `TRANSPORT_BIN` / `DROP_BIN`: channel-potential transport (`gripper = -1`) with button bump -> low anti-bounce drop (`z_drop = clip(table_z + bin_top + 0.120, 0.155, 0.188)`, `d_bin < 0.014 m`) -> wrist bin refinement -> increment `in_bin[color]`.
+  - `BUTTON_APPROACH` / `BUTTON_CLOSE` / `BUTTON_PRESS`: entered only when `in_bin == target_counts`; wrist refines button cap center -> closes gripper above cap -> vertical press stroke with wrist re-refinement and bounded local-offset recovery on non-contact misses.
+- **Premises (`tasks/premises.py`)**: `FixtureLocatedPremise` (bin & button present and separated, step-1 refresh) and `TargetTrackPremise` (active track alive and reachable before belt exit).
+- **High-Effort VLM Triggers (`effort="high"`, `max_calls=6`, `max_seconds=420`, `timeout=110 s`)**:
+  1. Unusual instruction phrasing / unmatched color-clause / quantifier fallback (`_vlm_parse_instruction`).
+  2. Reset fixture disambiguation if bin/button missing or ambiguous (`AnswerSheet`).
+  3. Deadlock color rescue in `WAIT` if cubes are visible under heavy tint/unseen shade (`AnswerSheet`).
+  4. Held-cube wrist verification before irreversible bin drop when wrist HSV is uncertain/low-margin/disagrees under tint (`_vlm_verify_held_cube`).
+- **Skill Package Files**: `SKILL.md`, `compile_prompt.md`, `compiled.schema.json`, `compile.json`, `opts.json`, and `rebuild/{compile_prompt.md,compiled.schema.json,compile.json}`.

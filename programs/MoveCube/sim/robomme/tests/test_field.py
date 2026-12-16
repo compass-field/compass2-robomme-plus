@@ -72,13 +72,11 @@ def test_correction_detours_around_a_blocking_bump():
 
 
 
-def test_stage_target_quat():
-    stage, _ = make_stage()
-    assert stage.target_quat is None
+def test_stage_optional_quat():
     q = np.array([0.0, 1.0, 0.0, 0.0])
-    s2 = Stage("rot", GOAL, [0.06] * 3, Workspace(GOAL, 0.07, 0.30), [], target_quat=q)
-    assert np.allclose(s2.target_quat, q)
-
+    s = Stage("orient", np.zeros(3), np.full(3, 0.02), Workspace(np.zeros(3), 0.05, 0.2), [], quat=q, rot_step=0.05)
+    assert np.allclose(s.quat, q) and abs(s.rot_step - 0.05) < 1e-9
+    print("ok test_stage_optional_quat")
 
 if __name__ == "__main__":
     for name, fn in list(globals().items()):

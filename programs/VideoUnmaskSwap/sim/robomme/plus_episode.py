@@ -350,6 +350,19 @@ def write_layout_dump(d: Path, video: list, reset: dict, goal: str, extra: dict 
                         joints=np.stack([np.asarray(f["joints"], dtype=float)[:7] if f.get("joints") is not None else np.full(7, np.nan)
                                          for f in allf]),
                         src_index=np.array([f.get("src_index", k) for k, f in enumerate(allf)]))
+    if all(f.get("wrist") is not None for f in allf):
+        wkw = {"rgb": np.stack([f["wrist"] for f in allf])}
+        if all(f.get("wrist_depth") is not None for f in allf):
+            wkw["depth"] = np.stack([np.asarray(f["wrist_depth"]).squeeze().astype(np.int16) for f in allf])
+        if all(f.get("wrist_extrinsic") is not None for f in allf):
+            wkw["extrinsic"] = np.stack([np.asarray(f["wrist_extrinsic"], dtype=np.float32) for f in allf])
+        if reset.get("wrist_intrinsics") is not None:
+            wkw["intrinsics"] = np.asarray(reset["wrist_intrinsics"], dtype=np.float32)
+        if all(f.get("extrinsic") is not None for f in allf):
+            wkw["front_extrinsic"] = np.stack([np.asarray(f["extrinsic"], dtype=np.float32) for f in allf])
+        if reset.get("intrinsics") is not None:
+            wkw["front_intrinsics"] = np.asarray(reset["intrinsics"], dtype=np.float32)
+        np.savez_compressed(d / "demo_wrist.npz", **wkw)
     if len(front) > 1:
         idx = np.unique(np.linspace(0, len(front) - 1, demo_frames).round().astype(int))
         _sheet([front[i] for i in idx], idx).save(d / "demo_sheet.png")

@@ -1,1 +1,4 @@
-{"extra_images": [], "extra_text": []}
+{
+  "extra_images": ["crops.png"],
+  "extra_text": ["scene_summary.txt"]
+}

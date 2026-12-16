@@ -1,4 +1,5 @@
 {
   "max_model_calls": 6,
-  "reserve_steps": 160
+  "reserve_steps": 140,
+  "vlm_enabled": true
 }

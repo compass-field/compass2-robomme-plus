@@ -1,1 +1,4 @@
-{"extra_images": ["demo_sheet.png"], "extra_text": ["rebuild.txt"]}
+{
+  "extra_images": ["mc_rebuild_sheet.png"],
+  "extra_text": ["rebuild.txt"]
+}

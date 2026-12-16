@@ -1,4 +1,9 @@
-A premise broke during execution: targets or cubes moved on the table.
-Images: (1) current front view, (2) numbered regions, (3) contact sheet of frames during the motion window.
+<!-- TEMPLATE rebuild prompt (skills/sim/robomme/<task>/rebuild/compile_prompt.md). Used only when a premise broke
+and the method's own evidence could not resolve it. rebuild.txt carries the mechanical reading. -->
+A premise of the robot's current decision broke while it worked: the scene changed. Images: (1) the current front
+view, (2) the same view with regions numbered, (3) a contact sheet of the frames since the change (frame labels are
+step numbers).
 
-Track the intended target disc from before the motion window to its new position in the current image (it may be at a new location). Use rebuild.txt as a hint; trust the frames. Set confident=false if uncertain.
+TODO: what to decide again. The answer may name a region that is NEW (not one of the earlier candidates).
+The mechanical reading in rebuild.txt is a hint; trust the frames. If the frames do not settle it, answer
+"confident": false.

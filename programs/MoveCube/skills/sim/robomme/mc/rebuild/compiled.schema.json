@@ -1,12 +1,12 @@
 {
   "type": "object",
   "additionalProperties": false,
-  "required": ["cube_region", "target_region", "tool_region", "confident", "notes"],
+  "required": ["action", "candidate_id", "cube_xy_hint", "confident", "reason"],
   "properties": {
-    "cube_region": {"type": "integer"},
-    "target_region": {"type": "integer"},
-    "tool_region": {"type": "integer"},
+    "action": {"type": "string", "enum": ["confirm", "switch_candidate", "recenter_cube", "retry_grasp"]},
+    "candidate_id": {"type": ["integer", "null"]},
+    "cube_xy_hint": {"type": ["string", "null"]},
     "confident": {"type": "boolean"},
-    "notes": {"type": "string"}
+    "reason": {"type": "string"}
   }
 }

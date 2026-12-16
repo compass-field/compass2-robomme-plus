@@ -89,7 +89,7 @@ Parameters (keyword arguments of `detect`; defaults in `plus_geo.DEFAULTS`):
 | `solidity` | 0.85 | Convexity limit for the area split |
 | `white_balance` | False | Correct colours by the robot's white links |
 
-The runtime is about 0.12 s per view on the <DEV_HOST> CPU.
+The runtime is about 0.12 s per view on the mibot CPU.
 
 ## 2. `evidence_check`: self-checks
 

@@ -1,0 +1,5 @@
+{
+  "max_model_calls": 6,
+  "reserve_steps": 160,
+  "vlm_verify": true
+}

@@ -1,28 +1,24 @@
-You are solving the robot manipulation task MoveCube, where the robot must move the target cube to the goal target disc using the exact same method and tool shown in the conditioning video.
+You are verifying the manipulation method and execution-scene tool binding for RoboMME-Plus MoveCube.
 
-Images provided in order:
-1. `front.png`: Current execution scene (front camera).
-2. `overlay.png`: Base region overlay (ignore these numbers; use `overlay_geo.png` numbers instead).
-3. `video_keys.png`: Key frames from the conditioning video (start, grasp, main action, release/end) showing WHICH method and WHICH tool the demonstrator used.
-4. `overlay_geo.png`: Current execution scene with geometry-first object candidates numbered (`1, 2, ...`).
+Inspect the supplied images carefully and independently from raw visual evidence BEFORE consulting any derived summary:
+1. `mc_evidence_sheet.png`: chronological key frames from the conditioning demonstration video showing how the expert moved the cube to the target (front and wrist views around grasp, contact, main action, and outcome).
+2. `mc_reset_annotated.png`: the CURRENT execution scene (front view on the left, top-down wrist view on the right) with numbered candidate markers on every detected tool handle / ball / cue grip (`#1`, `#2`, ...), plus markers for the detected cube (`C`) and target (`T`).
 
-`geo_regions.txt` lists each numbered candidate in `overlay_geo.png` (position, height, size, shape, colour) plus a mechanical video hint that may be wrong—always verify visually from `video_keys.png` and `overlay_geo.png`.
+Identify which of the 8 manipulation methods was demonstrated in the conditioning video:
+- `hook`: robot grasps a long tool with a wide U/C-shaped open hook head and PULLS the cube onto the target.
+- `poke`: robot grasps a long straight rod with a small round ball-tip and PUSHES the cube onto the target.
+- `scoop`: robot grasps a short dustpan/scoop tool, pushes the cube against the inclined ramp so the cube slides into the pan, lifts the cube off the table, carries it over the target, and tilts/dumps it out.
+- `ball`: robot grasps a sphere/ball, lifts it onto the inclined ramp, opens the gripper to release it so it rolls down the ramp and knocks the cube onto the target.
+- `cue`: robot grasps the elevated vertical handle on a pivoting billiard-cue fixture (~11-14 cm above the table), rotates it to aim at the cube, and strikes the cube forward at high speed.
+- `peg_push`: (original setup, single short orange peg, no ramp/ball/cue) robot picks up the peg and pushes the cube to the target.
+- `gripper_push`: (original setup) robot closes an empty gripper and pushes the cube directly without picking up any tool or the cube.
+- `grasp_putdown`: (original setup) robot directly picks up the cube with its gripper and places it onto the target.
 
-Decide from `video_keys.png` which of the 8 methods (ignoring any unused distractor tools on the table in `overlay_geo.png`) was demonstrated:
-- `hook`: L-shaped hook stick (white shaft, teal handle, peach L-hook tip) used to hook/pull the cube onto the target.
-- `poke`: straight stick (white shaft, teal handle, peach round knob tip) used to push/poke the cube onto the target.
-- `scoop`: dustpan scoop (teal handle, wide flat peach/grey scoop pan) used to scoop the cube, lift it, and dump it onto the target.
-- `ball`: yellow ball dropped onto the top/slope of the blue inclined ramp so it rolls down and knocks the cube onto the target.
-- `cue`: tapered billiard cue stick resting elevated on a grey bridge/holder, gripped at the butt and thrust forward like a pool cue to strike the cube.
-- `peg_push`: short solid orange peg (original benchmark) picked up to push/hook the cube onto the target.
-- `gripper_push`: no tool picked; gripper closes directly and pushes the cube onto the target.
-- `grasp_putdown`: no tool picked; gripper picks up the cube directly and places it onto the target.
+Then, on `mc_reset_annotated.png` (the CURRENT execution scene — layout and distractors may differ from the video!), identify:
+- `tool_candidate_id`: the integer candidate number (`1, 2, ...`) in the CURRENT execution scene corresponding to the demonstrated tool/ball/cue-grip (or `null` for `gripper_push` / `grasp_putdown`). Pay special attention to distinguishing `hook` (wide open U-shaped head) vs `poke` (narrow round ball tip) vs `scoop` (short flat solid pan) vs `ball` (sphere) vs `cue` (elevated vertical fixture handle).
+- `cube_ok`: `true` if marker `C` is on the movable cube, `false` otherwise.
+- `target_ok`: `true` if marker `T` is on the flat bullseye target disc, `false` otherwise.
+- `confidence`: `"high"`, `"medium"`, or `"low"`.
+- `reason`: concise factual justification referencing visual features of both the video and execution scene.
 
-Return JSON with `overlay_geo.png` candidate IDs:
-- `method`: one of the 8 method names above.
-- `tool_region`: `overlay_geo.png` ID of the tool/ball/cue to grasp (`0` if `gripper_push` or `grasp_putdown`).
-- `cube_region`: `overlay_geo.png` ID of the cube to be moved.
-- `target_region`: `overlay_geo.png` ID of the flat circular goal target disc.
-- `aux_region`: `overlay_geo.png` ID of the blue ramp (for `ball`) or cue/bridge (for `cue`), or `0` if not applicable.
-- `confident`: `true` if `video_keys.png` and `overlay_geo.png` clearly settle the method and IDs, else `false`.
-- `notes`: one short sentence stating the visual evidence.
+Do NOT blindly agree with any heuristic hint in `mc_summary.txt`; verify independently from the images.

@@ -1,4 +1,4 @@
-"""Registry of the 16 RoboMME-Plus task programs in this repository (clean-r10 / dev3).
+"""Registry of the 16 RoboMME-Plus task programs in this repository (compass2-high / dev5).
 
 Each program is the complete tree of one frozen COMPASS2 tag, vendored under
 ``programs/<Task>/``. ``tree`` is the git tree id in ``MANIFEST.json``; the copy in
@@ -30,22 +30,22 @@ class Task:
 
 
 _ROWS = [
-    ("BinFill", "bf", "bf-c3-final", "3a1762db739df04b9b60d3b1bbdbf1dcf1e331d6", "plus_run.py"),
-    ("ButtonUnmask", "bu", "bu-c3-final", "58071ccb680eca2a53e868216e5bf4049c355e8c", "plus_run.py"),
-    ("ButtonUnmaskSwap", "bus", "bus-c3-final", "26de55f8f488627a73ce5867d6f1d2ad03759fef", "plus_run.py"),
-    ("InsertPeg", "ip", "ip-c3-final", "5add3d9060b6ab8f9a83095a7f8eee4e04abe593", "plus_run.py"),
-    ("MoveCube", "mc", "mc-c3-final", "513a6874679da049ece24f2a29fd1b1dee2c620b", "plus_run.py"),
-    ("PatternLock", "pl", "pl-c3-final", "d31b2a0e1488d274a079986586681db966d309f7", "plus_run.py"),
-    ("PickHighlight", "ph", "ph-c3-final", "0b8e32b988e8cd98989c6886dd296e44709aea1f", "plus_run.py"),
-    ("PickXtimes", "px", "px-c3-final", "545c789237fa73aec99b018360e0137bfa263c72", "plus_run.py"),
-    ("RouteStick", "rs", "rs-c3-final", "4fa00a5d59a343876b85a729f21de5b312adbe5a", "plus_run.py"),
-    ("StopCube", "sc", "sc-c3-final", "1e60a4ce1c05691b4d4d2cb460056d610a08a0a0", "plus_run.py"),
-    ("SwingXtimes", "sx", "sx-c3-final", "1f76bb0ae4983498ac8597ab3b6767039500f8df", "plus_run.py"),
-    ("VideoPlaceButton", "vpb", "vpb-c3-final", "e10fd66982731c3dbaa4fcf1ce314c6311139726", "plus_run.py"),
-    ("VideoPlaceOrder", "vpo", "vpo-c3-final", "14d10e893f89ca5f93dc466bb7d268833e6eee67", "plus_run.py"),
-    ("VideoRepick", "vr", "vr-c3-final", "39947d1b0b68664d46ceab815280d1cb4f317af9", "plus_run.py"),
-    ("VideoUnmask", "vu", "vu-c3-final", "aa64a90fbe1586d6e26c8ae43d792606b41dcfad", "plus_run.py"),
-    ("VideoUnmaskSwap", "vus", "vus-c3-final", "07455d1590b5366435375968829113ebe035834b", "plus_run.py"),
+    ("BinFill", "bf", "bf-c5-final", "4e28468e1a61faf2c73fc0dadfc063214574a0c0", "plus_run.py"),
+    ("ButtonUnmask", "bu", "bu-c5-final", "55814c8afaa66b3cf7732ee81009f8ad9ed38904", "plus_run.py"),
+    ("ButtonUnmaskSwap", "bus", "bus-c5-final", "ed77f0f446a7aa85a0b5b3490bb6047a2fc95dad", "plus_run.py"),
+    ("InsertPeg", "ip", "ip-c5-final", "b17e45d9c1bf05432ae7906644be3441e122ce12", "plus_run.py"),
+    ("MoveCube", "mc", "mc-c5-final", "47e11a939e31ffe95f3a1b6bdd0609db9cc6960f", "plus_run.py"),
+    ("PatternLock", "pl", "pl-c5-final", "858fe29f4cf4a361a225ecb63cf5050f72b49ae6", "plus_run.py"),
+    ("PickHighlight", "ph", "ph-c5-final", "57d51dd6ae6ab5c5b4117fb8f018ac3e4e6106f8", "plus_run.py"),
+    ("PickXtimes", "px", "px-c5-final", "f323e118034765da02901a35524586139fbcf0f0", "plus_run.py"),
+    ("RouteStick", "rs", "rs-c5-final", "e55f6685c3cfe5326525949223ae3992a2024fe6", "plus_run.py"),
+    ("StopCube", "sc", "sc-c5-final", "d923557db64a5a638bd9910df7aa2ede07a6010a", "plus_run.py"),
+    ("SwingXtimes", "sx", "sx-c5-final", "69848a9be211894a407ac8794ec67ba324f6e90b", "plus_run.py"),
+    ("VideoPlaceButton", "vpb", "vpb-c5-final", "9116427c6c156f6b2dba81ce14a75c3f03038a27", "plus_run.py"),
+    ("VideoPlaceOrder", "vpo", "vpo-c5-final", "5973a1b2efcb6752f8bd6767a46e9d36d4a4ef52", "plus_run.py"),
+    ("VideoRepick", "vr", "vr-c5-final", "05b87717443af338dca82829b374ea91a1df1d82", "plus_run.py"),
+    ("VideoUnmask", "vu", "vu-c5-final", "3bd732672ef9cc8bd5b27d31d50c6e6a0403b003", "plus_run.py"),
+    ("VideoUnmaskSwap", "vus", "vus-c5-final", "dace79b4f12e7160d549d664124fd7eba1889d05", "plus_run.py"),
 ]
 
 TASKS = {name: Task(name, abbr, tag, commit, runner) for name, abbr, tag, commit, runner in _ROWS}

@@ -1,0 +1,24 @@
+{
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["grid_rows", "grid_cols", "pattern", "confident", "notes"],
+  "properties": {
+    "grid_rows": {"type": "integer", "minimum": 2, "maximum": 10},
+    "grid_cols": {"type": "integer", "minimum": 2, "maximum": 10},
+    "pattern": {
+      "type": "array",
+      "minItems": 2,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["row", "col"],
+        "properties": {
+          "row": {"type": "integer", "minimum": 1, "maximum": 10},
+          "col": {"type": "integer", "minimum": 1, "maximum": 10}
+        }
+      }
+    },
+    "confident": {"type": "boolean"},
+    "notes": {"type": "string"}
+  }
+}

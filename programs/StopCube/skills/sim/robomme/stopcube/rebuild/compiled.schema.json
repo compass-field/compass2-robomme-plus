@@ -1,12 +1,12 @@
 {
   "type": "object",
   "additionalProperties": false,
-  "required": ["button_region", "target_region", "cube_region", "confident", "notes"],
+  "required": ["button_id", "target_id", "cube_id", "confident", "notes"],
   "properties": {
-    "button_region": {"type": "integer", "description": "Updated region id of the button (0 if unchanged/unknown)"},
-    "target_region": {"type": "integer", "description": "Updated region id of the flat target (0 if unchanged/unknown)"},
-    "cube_region": {"type": "integer", "description": "Updated region id of the moving cube to stop (0 if unchanged/unknown)"},
+    "button_id": {"type": ["integer", "null"], "description": "Current candidate ID of the button, or null if occluded by the robot."},
+    "target_id": {"type": ["integer", "null"], "description": "Current candidate ID of the target ring, or null if occluded."},
+    "cube_id": {"type": ["integer", "null"], "description": "Current candidate ID of the moving target cube, or null if hidden."},
     "confident": {"type": "boolean"},
-    "notes": {"type": "string", "description": "One short sentence explaining the updated identification"}
+    "notes": {"type": "string"}
   }
 }

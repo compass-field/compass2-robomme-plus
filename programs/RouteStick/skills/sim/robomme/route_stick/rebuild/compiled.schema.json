@@ -1,0 +1,12 @@
+{
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["action", "board_blocking", "extra_clearance_m", "confident", "notes"],
+  "properties": {
+    "action": {"type": "string", "enum": ["wait", "widen_arc", "proceed"]},
+    "board_blocking": {"type": "boolean"},
+    "extra_clearance_m": {"type": "number"},
+    "confident": {"type": "boolean"},
+    "notes": {"type": "string"}
+  }
+}

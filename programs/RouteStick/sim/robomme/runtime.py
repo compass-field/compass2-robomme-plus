@@ -188,13 +188,12 @@ def slerp_limited(q0, q1, max_angle):
     return out / np.linalg.norm(out)
 
 
-def cartesian_to_joint(ep: Episode, o: StepObs, points, grippers, counts, quats=None) -> np.ndarray:
+def cartesian_to_joint(ep: Episode, o: StepObs, points, grippers, counts) -> np.ndarray:
     """Convert end-effector positions into joint-space actions through IK.
 
     This implements the orientation term of the field: corrections turn the gripper back toward the
     stage orientation (the top-down home orientation the policy starts from) by at most ROT_STEP per
-    action, or follow explicit per-point base-frame quaternions when `quats` is supplied. When IK has
-    no solution (or jumps discontinuously), the previous joint solution is repeated and counted as `ik_fail`.
+    action. When IK has no solution, the previous joint solution is repeated and counted as `ik_fail`.
 
     Args:
         ep: The running episode (kinematics and home orientation).
@@ -202,7 +201,6 @@ def cartesian_to_joint(ep: Episode, o: StepObs, points, grippers, counts, quats=
         points: End-effector positions, world frame, metres.
         grippers: Gripper command per point (+1 open, -1 closed).
         counts: Counter updated in place.
-        quats: Optional sequence of unit quaternions (w, x, y, z) in robot base frame, one per point.
 
     Returns:
         Array of shape (len(points), 8): 7 joint angles and the gripper command per action.
@@ -210,13 +208,9 @@ def cartesian_to_joint(ep: Episode, o: StepObs, points, grippers, counts, quats=
     q_now = ep.kin.fk_pose(o.q)[1]
     seed, out = o.q, []
     for k, (p, g) in enumerate(zip(points, grippers), start=1):
-        if quats is not None:
-            quat = np.asarray(quats[k - 1], dtype=float)
-            quat = quat / (np.linalg.norm(quat) + 1e-12)
-        else:
-            quat = slerp_limited(q_now, ep.home_quat, k * ROT_STEP) if ep.restore_orientation else q_now
+        quat = slerp_limited(q_now, ep.home_quat, k * ROT_STEP) if ep.restore_orientation else q_now
         sol = ep.kin.ik(p, quat, seed)
-        if sol is None or (quats is not None and float(np.max(np.abs(sol - seed))) > 0.65):
+        if sol is None:
             counts["ik_fail"] += 1
             sol = seed
         seed = sol
@@ -317,7 +311,7 @@ def run_episode(ep: Episode, task, mode: str = "field", max_steps: int = 1300, l
                               "reason": "field primitive: " + forced["name"], "start": o.p.round(4).tolist(),
                               "geom": geom_id(task.stage()),
                               "corr": np.round(np.asarray(forced["points"], dtype=float), 3).tolist()})
-            plan.extend(cartesian_to_joint(ep, o, forced["points"], forced["grippers"], counts, quats=forced.get("quats")))
+            plan.extend(cartesian_to_joint(ep, o, forced["points"], forced["grippers"], counts))
             plan_src = 2
         if not plan and staged and hasattr(task, "before_query"):
             new = task.before_query(o)
@@ -430,6 +424,6 @@ def save_video(frames, path: Path, fps: int = 20):
 
 
 def make_builder(task_name: str, max_steps: int = 1300):
-    """Create the benchmark environment builder for the test split with joint-angle actions."""
-    return BenchmarkEnvBuilder(env_id=task_name, dataset="test", action_space="joint_angle", gui_render=False,
+    """Create the benchmark environment builder for the val split with joint-angle actions."""
+    return BenchmarkEnvBuilder(env_id=task_name, dataset="val", action_space="joint_angle", gui_render=False,
                                max_steps=max_steps)

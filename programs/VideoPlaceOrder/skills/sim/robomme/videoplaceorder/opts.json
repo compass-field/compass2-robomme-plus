@@ -1,7 +1,0 @@
-{
-  "use_vlm": true,
-  "vlm_effort": "high",
-  "vlm_max_calls": 6,
-  "vlm_max_seconds": 420,
-  "vlm_timeout": 110
-}

@@ -1,6 +1,0 @@
-{
-  "extra_images": ["layout_compare.png", "route_evidence.png"],
-  "extra_text": ["route_summary.txt"],
-  "effort": "high",
-  "timeout": 110
-}

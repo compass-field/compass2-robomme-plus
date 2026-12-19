@@ -48,7 +48,7 @@ class TaskSpec:
 
 TASKS: dict[str, TaskSpec] = {}
 
-# Spec modules to import at registry load time (each defines SPEC). Empty in the base.
+# Spec modules to import at registry load time (each defines SPEC).
 _REGISTERED: list[str] = ["tasks.mc_plus"]
 
 

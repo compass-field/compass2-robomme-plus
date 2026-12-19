@@ -1,8 +1,8 @@
-# Compass2 base (`compass2-base-v1`): task-agnostic framework for RoboMME-Plus fine skills
+# Compass2 base (`compass2-base-v2`): task-agnostic framework for RoboMME-Plus fine skills
 
 This repository holds only the framework. It contains no task code, no task skill and no task parameters: the task
-registry (`sim/robomme/tasks/registry.py`) is empty. A per-task agent clones it into its dev dir and adds its task
-following the meta skill (`<META_SKILL_DIR>/SKILL.md`) and the template (`sim/robomme/tasks/template.py`).
+registry (`sim/robomme/tasks/registry.py`) is empty. A per-task agent initializes its workspace from it and adds its task
+following the meta skill (`meta/SKILL.md`) and the template (`sim/robomme/tasks/template.py`).
 
 ## What is here (all under `sim/robomme/` unless noted)
 
@@ -38,19 +38,18 @@ Do not edit the framework files for one task. If the framework lacks something g
 ## Running
 
 ```sh
-cd <dev dir>/code/sim/robomme
-PY=<EVAL_PYTHON>
-export ROBOMME_POLICY_REPO=<ROBOMME_POLICY_REPO> COMPASS_LLM_BROKER=http://127.0.0.1:8770 COMPILE_MODEL=gpt-6.1-sol
+cd $DEV_DIR/code/sim/robomme
+PY=${ROBOMME_PYTHON:-python3}
+export ROBOMME_POLICY_REPO=<ROBOMME_POLICY_LEARNING_DIR> COMPASS_LLM_BROKER=http://127.0.0.1:8770 COMPILE_MODEL=gpt-6.1-sol
 $PY tests/test_premises.py && $PY tests/test_field.py && $PY tests/test_shared_plus.py      # unit tests
-$PY tools/fake_plus/fake_plus_sim.py 0 <DEV_RUNS_DIR>/<dir>/fake/ep0 1300 --task <Task>   # original RoboMME, free
+$PY tools/fake_plus/fake_plus_sim.py 0 $RUNS_DIR/fake/ep0 1300 --task <Task>               # original RoboMME, free
 bash tools/fake_plus/run_suite.sh <Task> <suite.txt> <out dir> 1300                         # an injection suite, free
-bash <dev dir>/work/plus_start.sh <seed> <run name> "<purpose>"                             # ONE COUNTED Plus start
+bash $DEV_DIR/work/plus_start.sh <seed> <run name> "<purpose>"                              # ONE COUNTED Plus start
 ```
 
-Pool regressions (original RoboMME, CloudML 5090 pool, committed code only), from the machine that has ai-ssh:
-`~/main/compass-harness/robomme_pool/regress.sh --repo <dev dir>/code --rev <commit> --task <Task> --episodes 0-49 --max-steps 1300`
-(add `--suite <file>` for injection suites). The pool runs `sim/robomme/tools/fake_plus/fake_plus_sim.py <ep> <out>
-<max steps> --task <Task> [--inject <json>] [--video]` and reads its `RESULT` line; keep that interface.
+Optional parallel regressions (original RoboMME, committed code only) run
+`sim/robomme/tools/fake_plus/fake_plus_sim.py <ep> <out> <max steps> --task <Task> [--inject <json>] [--video]`
+and read its `RESULT` line; keep that interface.
 
 ## Rules built into the framework
 

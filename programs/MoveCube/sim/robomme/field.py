@@ -93,8 +93,6 @@ class Stage:
     gripper: float = 1.0             # gripper command used by field corrections (+1 open, -1 closed)
     transit_z: float = 0.20          # height of the detour over blocking bumps
     floor_z: float = 0.012           # table clearance for corrections
-    quat: np.ndarray | None = None   # optional stage target orientation (wxyz, base frame); None -> ep.home_quat
-    rot_step: float = 0.0            # optional max orientation step (rad/action); 0 -> runtime.ROT_STEP
 
     def __post_init__(self):
         self.goal = np.asarray(self.goal, dtype=float)

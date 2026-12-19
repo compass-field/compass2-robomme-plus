@@ -5,7 +5,7 @@ Copy to `tasks/<task>_plus.py`, rename the classes, replace every "TODO" with yo
 
     plus_run.py --task <Task> ...                       runs it on the Plus training sim (one counted start)
     tools/fake_plus/fake_plus_sim.py <ep> <out> 1300 --task <Task> [--inject '{...}']   runs it on ORIGINAL RoboMME
-    regress.sh --repo <dev dir>/code --rev <commit> --task <Task> ...          runs it on the CloudML pool
+    regress.sh --repo <dev dir>/code --rev <commit> --task <Task> ...          runs it on the GPU pool pool
 
 The pieces, in the order a decision flows through them:
 

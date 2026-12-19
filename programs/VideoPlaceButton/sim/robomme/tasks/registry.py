@@ -49,7 +49,7 @@ class TaskSpec:
 TASKS: dict[str, TaskSpec] = {}
 
 # Spec modules to import at registry load time (each defines SPEC). Empty in the base.
-_REGISTERED: list[str] = ["tasks.videoplacebutton_plus"]
+_REGISTERED: list[str] = ["tasks.vpb_plus"]
 
 
 def register(spec: TaskSpec) -> TaskSpec:

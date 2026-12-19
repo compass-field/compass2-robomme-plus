@@ -36,8 +36,8 @@ def _args(skill: Path, resets: Path, retries: int, timeout: int | None = None, b
         extra = json.loads((skill / "compile.json").read_text())
     return argparse.Namespace(
         skill=skill.resolve(), resets=resets.resolve(), model=os.environ.get("COMPILE_MODEL", "gpt-6.1-sol"),
-        effort=extra.get("effort") or os.environ.get("COMPILE_EFFORT", "medium"), extra_images=extra.get("extra_images", []),
-        extra_text=extra.get("extra_text", []), timeout=int(timeout or extra.get("timeout") or os.environ.get("COMPILE_TIMEOUT", 150)),
+        effort=os.environ.get("COMPILE_EFFORT", "medium"), extra_images=extra.get("extra_images", []),
+        extra_text=extra.get("extra_text", []), timeout=int(timeout or os.environ.get("COMPILE_TIMEOUT", 150)),
         retries=retries, backoff=backoff)
 
 

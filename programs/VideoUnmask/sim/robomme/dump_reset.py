@@ -76,7 +76,7 @@ def main():
     for part in args.episodes.split(","):
         a, _, b = part.partition("-")
         eps.extend(range(int(a), int(b or a) + 1))
-    builder = BenchmarkEnvBuilder(env_id=args.task, dataset="test", action_space=args.action_space,
+    builder = BenchmarkEnvBuilder(env_id=args.task, dataset="val", action_space=args.action_space,
                                   gui_render=False, max_steps=1300)
     for ep in eps:
         env = builder.make_env_for_episode(ep, include_front_depth=True, include_front_camera_extrinsic=True,

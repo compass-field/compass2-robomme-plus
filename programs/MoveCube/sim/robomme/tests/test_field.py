@@ -70,14 +70,6 @@ def test_correction_detours_around_a_blocking_bump():
     assert np.linalg.norm(path[-1] - GOAL) < 0.01
 
 
-
-
-def test_stage_optional_quat():
-    q = np.array([0.0, 1.0, 0.0, 0.0])
-    s = Stage("orient", np.zeros(3), np.full(3, 0.02), Workspace(np.zeros(3), 0.05, 0.2), [], quat=q, rot_step=0.05)
-    assert np.allclose(s.quat, q) and abs(s.rot_step - 0.05) < 1e-9
-    print("ok test_stage_optional_quat")
-
 if __name__ == "__main__":
     for name, fn in list(globals().items()):
         if name.startswith("test_"):

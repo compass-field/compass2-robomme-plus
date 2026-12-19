@@ -1,46 +1,381 @@
-"""COMPASS2-High task field for RoboMME-Plus VideoUnmaskSwap.
+"""Compass2 Tier-3 (v4-high) task field for VideoUnmaskSwap.
 
-Architecture:
-  - Unified multi-view (front + wrist) unmask/cover detection (handles Plus spawn-then-cover,
-    original RoboMME lift-and-drop, tall front occluders, and staggered unmasks).
-  - Proactive unbiased effort='high' VLM verification for initial cube color binding & instruction parsing
-    on cluttered/occluded/tinted/non-RGB scenes, plus dense local event-window VLM verification on
-    tracking ambiguity windows (degrades cleanly via FallbackLadder when broker is absent).
-  - Occlusion-aware, count-conserving fused front+wrist height-grid container tracker continuing
-    seamlessly from conditioning video through early live execution motion until settled.
-  - Pure field.py channel-potential stages (wait_settle, approach, pregrasp_lower, lift, putdown, retreat)
-    with policy-owned contact grasping inside tight guarded W_k, fresh per-stage non-target bumps
-    (containers + tall occluders), closed-loop millimeter re-centering, slip/empty-grasp recovery
-    (FailureCounter), and PremiseMonitor.
+Pipeline:
+  1. Parse ordered target cube color(s) from the instruction (1 or 2 sequential targets).
+  2. Detect unmasked colored cubes on the initial video frame(s) via 3D geometry + color.
+  3. Find the first covered frame (when white containers appear) and match each cube to its container.
+  4. Track all containers frame-by-frame in 3D world XY with adaptive stride and velocity-predicted
+     Hungarian assignment up to the first execution frame (`reset`).
+  5. Proactively verify with `effort="high"` VLM (`AnswerSheet`, `gpt-6.1-sol`) whenever tracking
+     margin is tight, frames were missed, or the episode has multiple swaps, with fast safe fallback
+     to the geometric tracker if the broker is unreachable.
+  6. Execute each target sequentially with non-target collision bumps, tight policy workspace W_k,
+     closed-loop grasp/lift verification, structured FailureCounter retries + deterministic top-down
+     contact fallback, and clean vertical putdown between sequential targets.
 """
 from __future__ import annotations
 
 import os
+import re
 from pathlib import Path
 
 import numpy as np
+from scipy.optimize import linear_sum_assignment
 
 from field import Bump, Stage, Workspace
-from tasks import evidence_check as ec
-from tasks.answer_sheet import Answer
-from tasks.plus_retry import FailureCounter, FallbackLadder
+from tasks import plus_geo as geo
+from tasks.answer_sheet import AnswerSheet
 from tasks.premises import BROKEN, OK, UNKNOWN, Check, Premise, PremiseMonitor, Resolution
+from tasks.plus_retry import FailureCounter
 from tasks.registry import TaskSpec
-from tasks import vus_perception as vp
 
 SPEC = TaskSpec(
     name="VideoUnmaskSwap",
     build_plus="tasks.vus_plus:build_plus",
-    skill="vus",
-    injector="tools.vus.inject:make",
-    opts={"max_model_calls": 6, "reserve_steps": 140, "vlm_enabled": True},
+    robot="gripper",
+    skill=None,
+    opts={"max_model_calls": 4, "reserve_steps": 160},
 )
 
+KNOWN_COLORS = ("red", "green", "blue", "yellow", "orange", "purple", "cyan")
+
+# Empirical front-camera perspective bias measured across all 25 train H5 demos:
+# front camera at +X sees the +X face of the 7.4cm tall container, shifting centroid +1.05cm in X.
+HANDLE_XY_BIAS = np.array([-0.010, 0.001], dtype=float)
+
+# Geometry constants from train H5 dissection (25 episodes)
+CONTAINER_MIN_TOP = 0.052      # containers are 7.3-7.4 cm tall; cubes are ~2.5-3.0 cm
+GRASP_Z = 0.062                # H5 median grasp Z = 6.24 cm (range 6.0-6.4 cm)
+APPROACH_Z = 0.185             # safe hover height above 7.4 cm containers
+LIFT_Z = 0.210                 # H5 lift Z = 19.7-20.8 cm; lift slightly higher for margin
+PUTDOWN_Z = 0.072              # H5 putdown release Z = 6.8-7.1 cm
+TRANSIT_Z = 0.225              # clearance over non-target containers
+FINGER_HOLD_MIN = 0.008        # H5 container handle width = 18.3 mm; <6mm means closed on air
+FINGER_HOLD_MAX = 0.033        # >35mm means open
 
 
-def _quat_mul(q1, q2):
-    w1, x1, y1, z1 = [float(v) for v in q1]
-    w2, x2, y2, z2 = [float(v) for v in q2]
+def parse_goal_colors(instruction: str) -> list[str]:
+    """Extract ordered target cube colors from the VideoUnmaskSwap instruction."""
+    low = (instruction or "").lower()
+    cols = re.findall(r"hiding\s+(?:the\s+)?([a-z]+)\s+cube", low)
+    cols = [c for c in cols if c in KNOWN_COLORS]
+    if cols:
+        return cols
+    # Fallback: scan for any known color words in order of appearance
+    found = []
+    for m in re.finditer(r"\b(" + "|".join(KNOWN_COLORS) + r")\b", low):
+        c = m.group(1)
+        if not found or found[-1] != c:
+            found.append(c)
+    return found or ["red"]
+
+
+def _detect_cubes_fallback(fr: geo.Frame) -> dict[str, np.ndarray]:
+    """Direct RGB+depth color-cluster detector for cubes on the table (fallback for geo.detect)."""
+    P = geo.backproject(fr.depth, fr.extrinsic, fr.K)
+    valid = np.isfinite(P).all(-1) & (P[..., 2] > 0.008) & (P[..., 2] < 0.055)
+    # Restrict to table workspace
+    valid &= (P[..., 0] > -0.35) & (P[..., 0] < 0.35) & (P[..., 1] > -0.35) & (P[..., 1] < 0.35)
+    rgb = fr.rgb.astype(float)
+    r, g, b = rgb[..., 0], rgb[..., 1], rgb[..., 2]
+    masks = {
+        "red": valid & (r > 130) & (r - np.maximum(g, b) > 55),
+        "green": valid & (g > 105) & (g - np.maximum(r, b) > 35),
+        "blue": valid & (b > 110) & (b - np.maximum(r, g) > 40),
+        "yellow": valid & (r > 140) & (g > 130) & (b < 80),
+    }
+    out = {}
+    for cname, m in masks.items():
+        if int(m.sum()) >= 12:
+            pts = P[m]
+            out[cname] = np.median(pts[:, :2], axis=0).astype(float)
+    return out
+
+
+def _detect_cubes(fr: geo.Frame) -> dict[str, np.ndarray]:
+    """Detect colored cubes on an unmasked frame using geometry first + RGB fallback."""
+    sc = geo.detect(fr, min_height=0.010, min_area_cm2=1.5)
+    cubes: dict[str, np.ndarray] = {}
+    for o in sc.objects:
+        if o.top < 0.052:
+            cname = str(o.colour.get("name", "unknown")).lower()
+            if cname in KNOWN_COLORS and cname not in cubes:
+                cubes[cname] = np.asarray(o.xy, dtype=float)
+    # Fill any missing standard colors via direct RGB+depth fallback
+    fb = _detect_cubes_fallback(fr)
+    for cname, xy in fb.items():
+        if cname not in cubes:
+            cubes[cname] = xy
+    return cubes
+
+
+def _detect_containers(fr: geo.Frame) -> list[geo.GeoObject]:
+    """Detect tall white containers on a frame."""
+    sc = geo.detect(fr)
+    return [o for o in sc.objects if o.top >= CONTAINER_MIN_TOP]
+
+
+def _make_demo_frame(demo_rgb, demo_depth, demo_q, demo_eef, demo_grip, extrinsic, K, t: int) -> geo.Frame:
+    q = demo_q[t] if demo_q is not None and not np.isnan(demo_q[t]).any() else None
+    eef = demo_eef[t] if demo_eef is not None and not np.isnan(demo_eef[t]).any() else None
+    fing = float(demo_grip[t, 0]) if demo_grip is not None and not np.isnan(demo_grip[t, 0]) else 0.04
+    return geo.Frame(
+        rgb=demo_rgb[t],
+        depth=demo_depth[t],
+        extrinsic=extrinsic,
+        K=K,
+        q=q,
+        eef=eef,
+        finger=fing,
+        cam="front",
+        step=t,
+    )
+
+
+def _track_video(ctx) -> dict:
+    """Analyze the conditioning video in ctx.dump/demo.npz and track all containers to reset."""
+    npz = np.load(ctx.dump / "demo.npz")
+    rgbs = npz["rgb"]
+    depths = npz["depth"]
+    qs = npz["joints"] if "joints" in npz else None
+    eefs = npz["eef"] if "eef" in npz else None
+    grips = npz["gripper"] if "gripper" in npz else None
+    T = len(rgbs)
+    extr = np.asarray(ctx.reset["extrinsic"], dtype=float)
+    K = ctx.reset.get("intrinsics")
+    if K is not None:
+        K = np.asarray(K, dtype=float)
+
+    def fr_at(t):
+        return _make_demo_frame(rgbs, depths, qs, eefs, grips, extr, K, t)
+
+    # 1. Detect cubes on unmasked frame(s)
+    cubes: dict[str, np.ndarray] = {}
+    t_unmask = 0
+    for t in (0, min(5, T - 1), min(10, T - 1)):
+        c_t = _detect_cubes(fr_at(t))
+        if len(c_t) > len(cubes):
+            cubes = c_t
+            t_unmask = t
+        if len(cubes) >= 3:
+            break
+
+    # 2. Find first covered frame (when >= 3 tall containers appear)
+    t_cover = None
+    init_containers: list[geo.GeoObject] = []
+    for t in range(1, T, 2):
+        conts = _detect_containers(fr_at(t))
+        if len(conts) >= 3:
+            # Check t-1 so we catch the exact first covered frame
+            if t > 1:
+                prev_conts = _detect_containers(fr_at(t - 1))
+                if len(prev_conts) >= len(conts):
+                    t_cover = t - 1
+                    init_containers = prev_conts
+                    break
+            t_cover = t
+            init_containers = conts
+            break
+    if t_cover is None:
+        # Fallback: use final frame containers
+        t_cover = T - 1
+        init_containers = _detect_containers(fr_at(T - 1))
+    # Update t_unmask to just before t_cover if cubes were still visible there
+    if t_cover >= 4:
+        t_pre = max(0, t_cover - 4)
+        c_pre = _detect_cubes(fr_at(t_pre))
+        if len(c_pre) >= len(cubes):
+            cubes = c_pre
+            t_unmask = t_pre
+
+    n_cont = len(init_containers)
+    tracks = {i: np.asarray(init_containers[i].xy, dtype=float) for i in range(n_cont)}
+    vels = {i: np.zeros(2, dtype=float) for i in range(n_cont)}
+
+    # Match cubes to initial containers via Hungarian assignment
+    color_to_track: dict[str, int] = {}
+    if cubes and n_cont > 0:
+        cnames = sorted(cubes.keys())
+        cost = np.zeros((len(cnames), n_cont))
+        for r, cn in enumerate(cnames):
+            for c in range(n_cont):
+                cost[r, c] = float(np.linalg.norm(cubes[cn] - tracks[c]))
+        ri, ci = linear_sum_assignment(cost)
+        for r, c in zip(ri, ci):
+            if cost[r, c] < 0.055:
+                color_to_track[cnames[r]] = int(c)
+
+    # 3. Adaptive-stride 3D tracking from t_cover to T-1
+    min_pair_dist = 1e9
+    max_step_disp = 0.0
+    n_missed = 0
+    close_frames: list[tuple[int, float]] = []
+    t = t_cover + 1
+    prev_t = t_cover
+    stride = 2
+    while t < T:
+        dets = _detect_containers(fr_at(t))
+        if len(dets) < n_cont:
+            n_missed += 1
+        if dets and n_cont > 0:
+            tids = sorted(tracks.keys())
+            dt = max(1, t - prev_t)
+            # Velocity-predicted position for smooth crossing disambiguation
+            preds = {tid: tracks[tid] + 0.5 * vels[tid] * dt for tid in tids}
+            cost = np.zeros((len(tids), len(dets)))
+            for r, tid in enumerate(tids):
+                for c, d in enumerate(dets):
+                    cost[r, c] = float(np.linalg.norm(preds[tid] - np.asarray(d.xy, dtype=float)))
+            ri, ci = linear_sum_assignment(cost)
+            matched_tids = set()
+            for r, c in zip(ri, ci):
+                tid = tids[r]
+                dxy = np.asarray(dets[c].xy, dtype=float)
+                raw_disp = float(np.linalg.norm(tracks[tid] - dxy))
+                if raw_disp < 0.085:
+                    new_vel = (dxy - tracks[tid]) / dt
+                    vels[tid] = 0.6 * new_vel + 0.4 * vels[tid]
+                    tracks[tid] = dxy
+                    max_step_disp = max(max_step_disp, raw_disp)
+                    matched_tids.add(tid)
+            for tid in tids:
+                if tid not in matched_tids:
+                    # Coast briefly with damped velocity
+                    tracks[tid] = tracks[tid] + 0.5 * vels[tid] * dt
+                    vels[tid] *= 0.5
+
+        # Compute current minimum pairwise distance
+        cur_min_d = 1e9
+        tids = sorted(tracks.keys())
+        for i in range(len(tids)):
+            for j in range(i + 1, len(tids)):
+                pd = float(np.linalg.norm(tracks[tids[i]] - tracks[tids[j]]))
+                cur_min_d = min(cur_min_d, pd)
+        if cur_min_d < min_pair_dist:
+            min_pair_dist = cur_min_d
+        if cur_min_d < 0.095:
+            close_frames.append((t, cur_min_d))
+
+        prev_t = t
+        # Drop to stride=1 whenever containers are close or a detection was missed
+        stride = 1 if (cur_min_d < 0.115 or len(dets) < n_cont) else 2
+        if t == T - 1:
+            break
+        t = min(T - 1, t + stride)
+
+    # 4. Final frame container detection & matching
+    final_dets = _detect_containers(fr_at(T - 1))
+    # Sort final detections left-to-right (by y, then x) for stable numbering 1..N
+    final_dets.sort(key=lambda o: (round(float(o.xy[1]), 2), round(float(o.xy[0]), 2)))
+    for idx, o in enumerate(final_dets, start=1):
+        o.id = idx
+
+    track_to_final_id: dict[int, int] = {}
+    if final_dets and n_cont > 0:
+        tids = sorted(tracks.keys())
+        cost = np.zeros((len(tids), len(final_dets)))
+        for r, tid in enumerate(tids):
+            for c, d in enumerate(final_dets):
+                cost[r, c] = float(np.linalg.norm(tracks[tid] - np.asarray(d.xy, dtype=float)))
+        ri, ci = linear_sum_assignment(cost)
+        for r, c in zip(ri, ci):
+            if cost[r, c] < 0.06:
+                track_to_final_id[tids[r]] = final_dets[c].id
+
+    color_to_final_id: dict[str, int] = {}
+    for cname, tid in color_to_track.items():
+        if tid in track_to_final_id:
+            color_to_final_id[cname] = track_to_final_id[tid]
+
+    # Pick representative key frames for VLM verification
+    key_frames = [("unmasked cubes before covering", rgbs[t_unmask])]
+    if t_cover < T - 1:
+        key_frames.append((f"first covered frame (t={t_cover})", rgbs[t_cover]))
+    if close_frames:
+        best_close_t = min(close_frames, key=lambda x: x[1])[0]
+        key_frames.append((f"closest swap pass (t={best_close_t})", rgbs[best_close_t]))
+
+    return {
+        "T": T,
+        "t_unmask": t_unmask,
+        "t_cover": t_cover,
+        "cubes": {k: v.tolist() for k, v in cubes.items()},
+        "n_cont": n_cont,
+        "min_pair_dist": round(float(min_pair_dist), 4) if min_pair_dist < 1e8 else None,
+        "max_step_disp": round(float(max_step_disp), 4),
+        "n_missed": n_missed,
+        "final_dets": final_dets,
+        "color_to_final_id": color_to_final_id,
+        "key_frames": key_frames,
+        "current_rgb": rgbs[T - 1],
+    }
+
+
+def _maybe_verify_with_vlm(ctx, track_info: dict, goal_colors: list[str], sheet: AnswerSheet) -> tuple[dict[str, int], dict]:
+    """Proactively verify target container IDs with effort='high' VLM when margin is tight or multi-swap."""
+    mapping = dict(track_info["color_to_final_id"])
+    final_dets = track_info["final_dets"]
+    min_pd = track_info["min_pair_dist"]
+    n_missed = track_info["n_missed"]
+    T = track_info["T"]
+
+    missing_colors = [c for c in goal_colors if c not in mapping]
+    low_margin = (min_pd is not None and min_pd < 0.095) or n_missed > 0 or bool(missing_colors)
+    # Tier 3 proactive check on hard/multi-swap episodes or low margin
+    should_ask = low_margin or (T >= 165)
+
+    vlm_meta = {"triggered": should_ask, "low_margin": low_margin, "used_vlm": False, "details": []}
+    if not should_ask or not final_dets:
+        return mapping, vlm_meta
+
+    for color in goal_colors:
+        geo_id = mapping.get(color)
+        hint = (f"3D container tracker says container {geo_id} (min_pair_dist={min_pd}m, missed={n_missed})"
+                if geo_id is not None else "3D tracker could not match this color")
+        q = (f"Which numbered white container currently hides the {color} cube after all swaps in the video? "
+             f"Trace the {color} cube from the unmasked frame through every container swap to NOW.")
+        ans = sheet.ask(
+            q,
+            candidates=final_dets,
+            current=track_info["current_rgb"],
+            keys=track_info["key_frames"],
+            hint=hint,
+            n_answers=1,
+            tag=f"verify_{color}",
+        )
+        vlm_meta["details"].append({
+            "color": color,
+            "geo_id": geo_id,
+            "vlm_ok": ans.ok,
+            "vlm_ids": ans.ids,
+            "confidence": ans.confidence,
+            "reason": ans.reason,
+        })
+        if ans.ok and ans.ids:
+            vlm_id = int(ans.ids[0])
+            # Trust VLM if geometric tracker missed or had low margin and VLM is confident
+            if geo_id is None or (low_margin and ans.confidence == "high" and vlm_id != geo_id):
+                ctx.log(f"  vus VLM override for {color}: {geo_id} -> {vlm_id} ({ans.confidence}: {ans.reason})")
+                mapping[color] = vlm_id
+                vlm_meta["used_vlm"] = True
+        else:
+            # Fast safe fallback: if broker is offline (e.g. HTTP 503), stop asking for remaining colors
+            if "HTTP 503" in ans.reason or "Connection" in ans.reason or "no broker" in ans.reason:
+                vlm_meta["broker_offline"] = True
+                ctx.log(f"  vus VLM unavailable ({ans.reason}); using geometric tracker fallback")
+                break
+    return mapping, vlm_meta
+
+
+def _interp_pts(p0: np.ndarray, p1: np.ndarray, step: float = 0.010, min_steps: int = 2) -> list[np.ndarray]:
+    d = float(np.linalg.norm(p1 - p0))
+    n = max(min_steps, int(np.ceil(d / step)))
+    return [p0 + (p1 - p0) * (k / n) for k in range(1, n + 1)]
+
+
+def _quat_mul(q1: np.ndarray, q2: np.ndarray) -> np.ndarray:
+    w1, x1, y1, z1 = q1
+    w2, x2, y2, z2 = q2
     return np.array([
         w1 * w2 - x1 * x2 - y1 * y2 - z1 * z2,
         w1 * x2 + x1 * w2 + y1 * z2 - z1 * y2,
@@ -49,969 +384,574 @@ def _quat_mul(q1, q2):
     ], dtype=float)
 
 
-def _yaw_quat(yaw: float):
-    import math
-    return np.array([math.cos(yaw * 0.5), 0.0, 0.0, math.sin(yaw * 0.5)], dtype=float)
+def _rot_z_quat(base_quat: np.ndarray, yaw_rad: float) -> np.ndarray:
+    """Rotate a base-frame quaternion around the vertical Z-axis by `yaw_rad`."""
+    qz = np.array([np.cos(0.5 * yaw_rad), 0.0, 0.0, np.sin(0.5 * yaw_rad)], dtype=float)
+    q = _quat_mul(qz, base_quat)
+    return q / (np.linalg.norm(q) + 1e-12)
 
-# ---------------------------------------------------------------------------------------------------------
-# Premises
-# ---------------------------------------------------------------------------------------------------------
-class ContainersSettledPremise(Premise):
-    """Checks that containers remain stationary while we are not in wait_settle."""
-    name = "containers_settled"
+
+class TargetContainerPresent(Premise):
+    """Premise: the current target container is still detected near its expected XY when not occluded by the arm."""
+    name = "target_container_present"
     cost = 0
     stale_after = None
 
-    def __init__(self, field_ref):
-        self.f = field_ref
-        self._moving_streak = 0
+    def __init__(self, get_target_xy, get_phase, radius=0.055):
+        self._get_xy = get_target_xy
+        self._get_phase = get_phase
+        self.radius = radius
 
     def check(self, o, step):
-        if self.f.phase == "wait_settle" or self.f.dynamic_mode:
-            self._moving_streak = 0
+        # Only check periodically while approaching (container still on table, arm high)
+        if self._get_phase() != "approach" or step % 12 != 0 or o.p[2] < 0.16:
+            return Check(UNKNOWN, "not approaching or skipped cadence")
+        txy = self._get_xy()
+        if txy is None:
+            return Check(UNKNOWN, "no active target")
+        fr = geo.frame_from_obs(o, cam="front")
+        dets = _detect_containers(fr)
+        if not dets:
+            return Check(UNKNOWN, "no containers detected")
+        dists = [float(np.linalg.norm(np.asarray(d.xy, dtype=float) + HANDLE_XY_BIAS - txy)) for d in dets]
+        if min(dists) <= self.radius:
             return Check(OK)
-        # Only check while arm is high and clear of containers (not holding/moving a container!)
-        if self.f.phase not in ("approach", "retreat") or float(o.p[2]) < 0.165:
-            self._moving_streak = 0
-            return Check(OK)
-        if self.f.last_bg_moved_cnt >= 2:
-            self._moving_streak += 1
-        else:
-            self._moving_streak = 0
-        if self._moving_streak >= 4:
-            return Check(BROKEN, f"background containers moved ({self.f.last_bg_moved_cnt} bins)")
-        return Check(OK)
+        return Check(BROKEN, f"nearest container is {min(dists)*100:.1f}cm from target")
 
     def resolve(self, window):
-        return Resolution(True, "reenter_wait_settle", "mechanical:track_resumed_motion")
-
-    def best_guess(self, window):
-        return Resolution(True, "reenter_wait_settle", "best_guess:retrack")
-
-
-class TargetPresentPremise(Premise):
-    """Checks that the current target container is still detected near its tracked xy during approach."""
-    name = "target_present"
-    cost = 0
-    stale_after = None
-
-    def __init__(self, field_ref):
-        self.f = field_ref
-        self._miss_streak = 0
-
-    def check(self, o, step):
-        if self.f.phase != "approach" or float(o.p[2]) < 0.145:
-            self._miss_streak = 0
-            return Check(OK)
-        tid = self.f.current_tid()
-        if tid is None or tid not in self.f.tracker.tracks:
-            return Check(BROKEN, "no active target track")
-        tr = self.f.tracker.tracks[tid]
-        if tr.unseen >= 6:
-            self._miss_streak += 1
-            if self._miss_streak >= 3:
-                return Check(BROKEN, f"target track {tid} unseen for {tr.unseen} steps")
-            return Check(UNKNOWN, "briefly unseen")
-        self._miss_streak = 0
-        return Check(OK)
-
-    def resolve(self, window):
-        tid = self.f.current_tid()
-        if tid is not None and tid in self.f.tracker.tracks:
-            return Resolution(True, self.f.tracker.tracks[tid].xy.tolist(), "mechanical:tracker_xy")
         return None
 
     def best_guess(self, window):
-        tid = self.f.current_tid()
-        xy = self.f.tracker.tracks[tid].xy.tolist() if (tid is not None and tid in self.f.tracker.tracks) else [0.0, 0.0]
-        return Resolution(True, xy, "best_guess:keep_tracked_xy")
+        txy = self._get_xy()
+        return Resolution(True, txy.tolist() if txy is not None else None, "best_guess:keep")
 
 
-# ---------------------------------------------------------------------------------------------------------
-# VideoUnmaskSwap Field
-# ---------------------------------------------------------------------------------------------------------
-class VideoUnmaskSwapField:
-    """Staged potential field + live fused front/wrist tracker for VideoUnmaskSwap."""
+class VusField:
+    """Multi-target field for VideoUnmaskSwap."""
 
-    APPROACH_OFFSETS = ((0.0, 0.0), (0.007, 0.0), (-0.007, 0.0), (0.0, 0.007), (0.0, -0.007))
+    RETRY_OFFSETS = (
+        np.array([0.000, 0.000]),
+        np.array([-0.008, 0.000]),
+        np.array([0.008, 0.000]),
+        np.array([0.000, -0.008]),
+        np.array([0.000, 0.008]),
+    )
 
-    def __init__(self, ctx, tracker: vp.ContainerTracker, pick_groups: list[dict],
-                 meta_summary: dict, ladder: FallbackLadder):
+    def __init__(self, ctx, targets: list[dict], all_containers: dict[int, np.ndarray],
+                 track_info: dict, sheet: AnswerSheet, vlm_meta: dict):
         self.ctx = ctx
         self.log = ctx.log
-        self.tracker = tracker
-        self.pick_groups = pick_groups       # [{"color": str, "pick_all": bool, "tids": [int]}]
-        self.meta_summary = meta_summary
-        self.ladder = ladder
+        self.targets = targets                  # [{"color": str, "id": int, "xy": np.ndarray}, ...]
+        self.all_containers = {k: np.asarray(v, dtype=float).copy() for k, v in all_containers.items()}
+        self.track_info = track_info
+        self.sheet = sheet
+        self.vlm_meta = vlm_meta
 
-        self.step_limit = int(ctx.step_limit or 1200)
-        self.reserve = int(ctx.opts.get("reserve_steps", 140))
-        self.fc = FailureCounter(reperceive_after=2, give_up_after=5, log=ctx.log)
-
-        # Ordered flat pick plan: list of (tid, color) built/updated upon settle
-        self.pick_plan: list[tuple[int, str]] = self._build_flat_plan(ref_xy=np.array([0.0, 0.0]))
-        self.pick_idx = 0
-        self.picked_tids: set[int] = set()
-
-        # Motion & settling state
-        self.p_hold = np.asarray(ctx.episode.obs.p, dtype=float).copy()
-        self.phase = "wait_settle"
-        self.phase_steps = 0
-        self.still_streak = 0
-        self.wait_total_steps = 0
-        self.dynamic_mode = False
-        self.last_max_move = 0.0
-        self.last_med_move = 0.0
-        self.last_moved_cnt = 0
-        self.last_max_win_disp = 0.0
-        self.last_moved_win_cnt = 0
-        self.last_bg_moved_cnt = 0
-        self.settle_step: int | None = None
-
-        # Grasp / lift / putdown state
-        self.grasp_confirm_streak = 0
-        self._grasp_lift_streak = 0
-        self._grasp_min_z = 1.0
-        self._prev_finger = 0.04
-        self.empty_close_streak = 0
-        self.bare_cube_streak = 0
-        self.slip_streak = 0
-        self.lift_hold_streak = 0
-        self.release_open_streak = 0
-        self.hover_assisted = False
-        self.offset_idx = 0
-        self.target_xy = np.zeros(2, dtype=float)
-        self._orig_home_quat = np.asarray(getattr(ctx.episode, "home_quat", np.array([0.0, 1.0, 0.0, 0.0])), dtype=float).copy()
-        self.track_obb_xy: dict[int, np.ndarray] = {}
-        self.track_obb_yaw: dict[int, float] = {}
-        self._changed = False
-        self._premise_rebuilt = False
-        self._cur_stage: Stage | None = None
-
-        # Keep base src_index offset for live execution steps
-        self._src_base = int(self.tracker.last_src_t or 0) + 1
-        self._live_steps = 0
+        self.t_idx = 0
+        self.phase = "approach"                 # approach | grasp | lift_hold | putdown | done
+        self._changed = True
+        self._phase_step = 0
+        self._hold_steps = 0
+        self._air_close_steps = 0
+        self._lifted_hold_steps = 0
+        self._pending_forced = None
+        self._grasp_origin_xy = None
+        self._did_wrist_refine = False
+        self._base_home_quat = (
+            np.asarray(ctx.episode.home_quat, dtype=float).copy()
+            if getattr(ctx.episode, "home_quat", None) is not None else None
+        )
+        self._vlm_offline = bool(vlm_meta.get("broker_offline", False))
+        self._retry = FailureCounter(reperceive_after=2, give_up_after=6, log=ctx.log)
 
         self.monitor = PremiseMonitor(
-            [ContainersSettledPremise(self), TargetPresentPremise(self)],
-            step_limit=self.step_limit,
-            reserve=self.reserve,
-            rebuild=self._rebuild,
-            on_resolved=self._on_resolved,
+            [TargetContainerPresent(self._current_xy, lambda: self.phase)],
+            step_limit=ctx.step_limit,
+            reserve=int(ctx.opts.get("reserve_steps", 160)),
+            rebuild=None,
+            on_resolved=None,
             log=ctx.log,
             trace=ctx.trace,
         )
-        self._cur_stage = self._build_stage()
+        self._stage = self._build_stage()
 
-    # ---- plan ordering
-    def _build_flat_plan(self, ref_xy: np.ndarray) -> list[tuple[int, str]]:
-        plan: list[tuple[int, str]] = []
-        cur = np.asarray(ref_xy, dtype=float)
-        used = set()
-        for grp in self.pick_groups:
-            col = grp["color"]
-            cands = [t for t in grp["tids"] if t in self.tracker.tracks and t not in used]
-            if not cands:
-                continue
-            if grp.get("pick_all", False) or len(cands) > 1:
-                # Greedy nearest-neighbor order within an unordered multi-container group
-                rem = list(cands)
-                while rem:
-                    nxt = min(rem, key=lambda k: float(np.linalg.norm(self.tracker.tracks[k].xy - cur)))
-                    plan.append((nxt, col))
-                    used.add(nxt)
-                    cur = self.tracker.tracks[nxt].xy.copy()
-                    rem.remove(nxt)
-            else:
-                nxt = cands[0]
-                plan.append((nxt, col))
-                used.add(nxt)
-                cur = self.tracker.tracks[nxt].xy.copy()
-        return plan
-
-    def current_tid(self) -> int | None:
-        if 0 <= self.pick_idx < len(self.pick_plan):
-            return self.pick_plan[self.pick_idx][0]
+    def _current_target(self) -> dict | None:
+        if 0 <= self.t_idx < len(self.targets):
+            return self.targets[self.t_idx]
         return None
 
-    def current_color(self) -> str:
-        if 0 <= self.pick_idx < len(self.pick_plan):
-            return self.pick_plan[self.pick_idx][1]
-        return "red"
+    def _current_xy(self) -> np.ndarray | None:
+        tgt = self._current_target()
+        return tgt["xy"] if tgt is not None else None
 
-    # ---- fresh per-stage bumps (NEVER shared across stages!)
-    def _make_bumps(self, exclude_tid: int | None) -> list[Bump]:
-        bumps: list[Bump] = []
-        tz = float(self.tracker.table_z)
-        ctop = float(self.tracker.cont_top)
-        for k, tr in self.tracker.tracks.items():
-            if k == exclude_tid:
+    def _non_target_bumps(self, active_id: int) -> list[Bump]:
+        bumps = []
+        for cid, cxy in self.all_containers.items():
+            if cid == active_id:
                 continue
             bumps.append(Bump(
-                name=f"bin_{k}",
-                centre=np.array([float(tr.xy[0]), float(tr.xy[1]), tz + ctop * 0.65], dtype=float),
-                half=np.array([0.044, 0.044, ctop * 1.15], dtype=float),
+                name=f"container_{cid}",
+                centre=np.array([cxy[0], cxy[1], 0.042], dtype=float),
+                half=np.array([0.042, 0.042, 0.075], dtype=float),
                 weight=1.0,
-            ))
-        for i, tb in enumerate(self.tracker.tall_boxes):
-            tx, ty, rad, top, ln, wd = tb
-            hx = max(ln * 0.5 + 0.038, rad)
-            hy = max(wd * 0.5 + 0.038, rad)
-            bumps.append(Bump(
-                name=f"tall_{i}",
-                centre=np.array([tx, ty, tz + top * 0.5], dtype=float),
-                half=np.array([hx, hy, top * 0.55 + 0.03], dtype=float),
-                weight=1.2,
             ))
         return bumps
 
-    def _set_phase(self, new_phase: str, ev: list[str], msg: str | None = None):
-        self.phase = new_phase
-        self.phase_steps = 0
-        self.grasp_confirm_streak = 0
-        self._grasp_lift_streak = 0
-        self._grasp_min_z = 1.0
-        self.empty_close_streak = 0
-        self.bare_cube_streak = 0
-        self.slip_streak = 0
-        self.lift_hold_streak = 0
-        self.release_open_streak = 0
-        if new_phase in ("approach", "wait_settle"):
-            self.hover_assisted = False
-        self._cur_stage = self._build_stage()
-        self._changed = True
-        if msg:
-            ev.append(msg)
-
-    def _fit_settled_obbs(self, o):
-        """Fit exact top-face OBB center (TCP-calibrated) and yaw from overhead wrist depth at settle."""
-        wd = getattr(o, "wrist_depth", None)
-        we = getattr(o, "wrist_extrinsic", None)
-        wK = getattr(o, "wrist_K", None)
-        if wd is None or we is None:
-            return
-        ctop = float(self.tracker.cont_top)
-        tz = float(self.tracker.table_z)
-        for k, tr in self.tracker.tracks.items():
-            c_xy, yaw = vp.fit_top_face_obb(wd, we, wK, tr.xy, cont_top=ctop, table_z=tz)
-            if c_xy is not None:
-                # Calibrate top-face wrist depth center to Panda TCP grasp center (-8mm x, -2mm y)
-                self.track_obb_xy[k] = c_xy - np.array([0.008, 0.002], dtype=float)
-                self.track_obb_yaw[k] = float(yaw)
-
-    def _refit_target_obb(self, o, tid: int | None) -> bool:
-        """Re-perceive a nudged/displaced target container from live overhead depth on retry."""
-        if tid is None or tid not in self.tracker.tracks:
-            return False
-        ctop = float(self.tracker.cont_top)
-        tz = float(self.tracker.table_z)
-        wd = getattr(o, "wrist_depth", None)
-        we = getattr(o, "wrist_extrinsic", None)
-        wK = getattr(o, "wrist_K", None)
-        fK = getattr(o, "intrinsics", None)
-        tall_xyr = [(tb[0], tb[1], tb[2]) for tb in self.tracker.tall_boxes]
-        hm = vp.build_height_grid(
-            o.depth, o.extrinsic, wd, we, fK, wK,
-            table_z=tz, h_lo=self.tracker.h_lo, h_hi=self.tracker.h_hi,
-            tall_boxes=tall_xyr,
-        )
-        preds = [tr.xy for tr in self.tracker.tracks.values()]
-        dets = vp.extract_dets_from_grid(hm, h_lo=self.tracker.h_lo, single_area=self.tracker.single_area, preds=preds)
-        if not dets:
-            return False
-        ref_xy = self.tracker.tracks[tid].xy
-        # Exclude detections clearly belonging to OTHER stationary tracks
-        other_xys = [tr.xy for k, tr in self.tracker.tracks.items() if k != tid]
-        best_xy = None
-        best_d = 0.085
-        for d in dets:
-            dxy = np.array([d[0], d[1]], dtype=float)
-            dist = float(np.linalg.norm(dxy - ref_xy))
-            if dist < best_d:
-                if other_xys and min(float(np.linalg.norm(dxy - ox)) for ox in other_xys) < 0.042 and dist > 0.032:
-                    continue
-                best_d = dist
-                best_xy = dxy
-        if best_xy is None:
-            return False
-        self.tracker.tracks[tid].xy = best_xy.copy()
-        if wd is not None and we is not None:
-            c_xy, yaw = vp.fit_top_face_obb(wd, we, wK, best_xy, cont_top=ctop, table_z=tz)
-            if c_xy is not None:
-                self.track_obb_xy[tid] = c_xy - np.array([0.008, 0.002], dtype=float)
-                self.track_obb_yaw[tid] = float(yaw)
-                self.target_xy = self.track_obb_xy[tid].copy()
-                return True
-        self.track_obb_xy.pop(tid, None)
-        self.target_xy = best_xy.copy()
-        return True
-
-    def _apply_target_orientation(self, tid: int | None):
-        if not hasattr(self.ctx.episode, "home_quat"):
-            return
-        if self.phase == "wait_settle" or tid is None or tid not in self.track_obb_yaw:
-            self.ctx.episode.home_quat = self._orig_home_quat.copy()
-        else:
-            yaw = float(self.track_obb_yaw[tid])
-            self.ctx.episode.home_quat = _quat_mul(_yaw_quat(yaw), self._orig_home_quat)
-
-    def _transit_z_for(self, target_xy: np.ndarray, base_z: float) -> float:
-        tz = float(self.tracker.table_z)
-        z = float(base_z)
-        cur_xy = getattr(self, "_last_eef_xy", None)
-        for tb in self.tracker.tall_boxes:
-            tx, ty, rad, top, ln, wd = tb
-            if cur_xy is not None:
-                a = np.asarray(cur_xy, dtype=float)
-                b = np.asarray(target_xy, dtype=float)
-                ab = b - a
-                denom = float(np.dot(ab, ab))
-                t = float(np.clip(np.dot(np.array([tx, ty]) - a, ab) / denom, 0.0, 1.0)) if denom > 1e-6 else 0.0
-                closest = a + t * ab
-                d = float(np.linalg.norm(closest - np.array([tx, ty])))
-                clear_r = max(rad, 0.5 * max(ln, wd)) + 0.085
-                if d < clear_r:
-                    z = max(z, tz + float(top) + 0.055)
-        return z
-
     def _build_stage(self) -> Stage:
-        tz = float(self.tracker.table_z)
-        ctop = float(self.tracker.cont_top)
-        approach_z = tz + max(0.135, ctop + 0.064)
-        grasp_z = tz + max(0.095, ctop + 0.028)
-        lift_z = tz + max(0.208, ctop + 0.134)
-        putdown_z = tz + max(0.068, ctop - 0.002)
-        retreat_z = tz + max(0.202, ctop + 0.128)
-        transit_z = tz + max(0.225, ctop + 0.150)
-
-        tid = self.current_tid()
-        col = self.current_color()
-        if tid is not None:
-            if tid in self.track_obb_xy:
-                self.target_xy = self.track_obb_xy[tid].copy()
-            elif tid in self.tracker.tracks:
-                self.target_xy = self.tracker.tracks[tid].xy.copy()
-        self._apply_target_orientation(tid)
-        dx, dy = self.APPROACH_OFFSETS[self.offset_idx % len(self.APPROACH_OFFSETS)]
-        tx, ty = float(self.target_xy[0] + dx), float(self.target_xy[1] + dy)
-        transit_z = self._transit_z_for(np.array([tx, ty], dtype=float), transit_z)
-        prompt = f"pick up the container that hides the {col} cube"
-
-        if self.phase == "wait_settle":
-            g = self.p_hold.copy()
+        tgt = self._current_target()
+        if tgt is None or self.phase == "done":
+            xy = self.targets[-1]["xy"]
+            g = np.array([xy[0], xy[1], LIFT_Z], dtype=float)
             return Stage(
-                name="wait_settle",
+                name="done",
                 goal=g,
-                sigma=np.array([0.005, 0.005, 0.005]),
-                workspace=Workspace(g, radius=0.0, z_max=-1.0),
+                sigma=[0.025, 0.025, 0.025],
+                workspace=Workspace(g, 0.03, 0.28),
                 bumps=[],
-                prompt=prompt,
-                gripper=1.0,
-                transit_z=max(float(g[2]), 0.25),
+                prompt=self.ctx.instruction,
+                gripper=-1.0,
+                transit_z=TRANSIT_Z,
             )
+
+        color = tgt["color"]
+        cid = tgt["id"]
+        xy = tgt["xy"]
+        prompt = f"pick up the container hiding the {color} cube"
+        bumps = self._non_target_bumps(cid)
 
         if self.phase == "approach":
-            g = np.array([tx, ty, approach_z], dtype=float)
+            g = np.array([xy[0], xy[1], APPROACH_Z], dtype=float)
             return Stage(
-                name=f"approach_{self.pick_idx}_{col}",
+                name=f"approach_{self.t_idx}_{color}",
                 goal=g,
-                sigma=np.array([0.010, 0.010, 0.012]),
-                workspace=Workspace(g, radius=0.0, z_max=-1.0),
-                bumps=self._make_bumps(exclude_tid=tid),
+                sigma=[0.018, 0.018, 0.022],
+                workspace=Workspace(g, 0.025, 0.25),
+                bumps=bumps,
                 prompt=prompt,
                 gripper=1.0,
-                transit_z=transit_z,
-            )
-
-        if self.phase == "pregrasp_lower":
-            # Bring open yaw-aligned gripper cleanly to the container rim (0.074m, or 0.068m on retry) where pi0.5 closes reliably!
-            pg_z = tz + (max(0.064, ctop - 0.003) if self.offset_idx >= 1 else max(0.070, ctop + 0.002))
-            g = np.array([tx, ty, pg_z], dtype=float)
-            return Stage(
-                name=f"pregrasp_{self.pick_idx}_{col}",
-                goal=g,
-                sigma=np.array([0.012, 0.012, 0.014]),
-                workspace=Workspace(g, radius=0.0, z_max=-1.0),
-                bumps=self._make_bumps(exclude_tid=tid),
-                prompt=prompt,
-                gripper=1.0,
-                transit_z=transit_z,
+                transit_z=TRANSIT_Z,
             )
 
         if self.phase == "grasp":
-            g = np.array([tx, ty, grasp_z], dtype=float)
-            # Tight guarded policy workspace: radius strictly < half minimum neighbor spacing (~93mm)
+            g = np.array([xy[0], xy[1], GRASP_Z], dtype=float)
             return Stage(
-                name=f"grasp_{self.pick_idx}_{col}",
+                name=f"grasp_{self.t_idx}_{color}",
                 goal=g,
-                sigma=np.array([0.018, 0.018, 0.028]),
-                workspace=Workspace(np.array([tx, ty, tz]), radius=0.040, z_max=tz + max(0.158, ctop + 0.086), guard=0.32),
-                bumps=self._make_bumps(exclude_tid=tid),
+                sigma=[0.012, 0.012, 0.015],
+                workspace=Workspace(np.array([xy[0], xy[1], 0.07]), radius=0.060, z_max=0.22, guard=0.25),
+                bumps=bumps,
                 prompt=prompt,
                 gripper=1.0,
-                transit_z=transit_z,
+                transit_z=TRANSIT_Z,
             )
 
-        if self.phase == "lift":
-            g = np.array([float(self.target_xy[0]), float(self.target_xy[1]), lift_z], dtype=float)
+        if self.phase == "lift_hold":
+            g = np.array([xy[0], xy[1], LIFT_Z], dtype=float)
             return Stage(
-                name=f"lift_{self.pick_idx}_{col}",
+                name=f"lift_hold_{self.t_idx}_{color}",
                 goal=g,
-                sigma=np.array([0.014, 0.014, 0.015]),
-                workspace=Workspace(g, radius=0.0, z_max=-1.0),
-                bumps=self._make_bumps(exclude_tid=tid),
+                sigma=[0.020, 0.020, 0.015],
+                workspace=Workspace(g, 0.04, 0.28),
+                bumps=[],
                 prompt=prompt,
                 gripper=-1.0,
-                transit_z=lift_z,
+                transit_z=TRANSIT_Z,
             )
 
-        if self.phase == "putdown_descend":
-            g = np.array([float(self.target_xy[0]), float(self.target_xy[1]), putdown_z], dtype=float)
-            return Stage(
-                name=f"putdown_{self.pick_idx}_{col}",
-                goal=g,
-                sigma=np.array([0.008, 0.008, 0.010]),
-                workspace=Workspace(g, radius=0.0, z_max=-1.0),
-                bumps=self._make_bumps(exclude_tid=tid),
-                prompt="put down the container",
-                gripper=-1.0,
-                transit_z=transit_z,
-            )
-
-        if self.phase == "putdown_release":
-            g = np.array([float(self.target_xy[0]), float(self.target_xy[1]), putdown_z + 0.006], dtype=float)
-            return Stage(
-                name=f"release_{self.pick_idx}_{col}",
-                goal=g,
-                sigma=np.array([0.012, 0.012, 0.012]),
-                workspace=Workspace(g, radius=0.0, z_max=-1.0),
-                bumps=self._make_bumps(exclude_tid=tid),
-                prompt="put down the container",
-                gripper=1.0,
-                transit_z=transit_z,
-            )
-
-        # retreat (or reposition)
-        g = np.array([float(self.target_xy[0]), float(self.target_xy[1]), retreat_z], dtype=float)
+        # putdown
+        oxy = self._grasp_origin_xy if self._grasp_origin_xy is not None else xy
+        g = np.array([oxy[0], oxy[1], APPROACH_Z], dtype=float)
         return Stage(
-            name=f"{self.phase}_{self.pick_idx}_{col}",
+            name=f"putdown_{self.t_idx}_{color}",
             goal=g,
-            sigma=np.array([0.015, 0.015, 0.020]),
-            workspace=Workspace(g, radius=0.0, z_max=-1.0),
-            bumps=self._make_bumps(exclude_tid=tid),
+            sigma=[0.020, 0.020, 0.020],
+            workspace=Workspace(g, 0.04, 0.26),
+            bumps=[],
             prompt=prompt,
             gripper=1.0,
-            transit_z=transit_z,
+            transit_z=TRANSIT_Z,
         )
 
-    # ---- premise callbacks
-    def _rebuild(self, window, info):
-        # Mechanical resolution handles resumed motion & drift; fallback to keeping current track
-        return None
+    def _set_phase(self, phase: str, ev: list[str], msg: str):
+        self.phase = phase
+        self._phase_step = 0
+        self._hold_steps = 0
+        self._air_close_steps = 0
+        self._lifted_hold_steps = 0
+        self._did_wrist_refine = False
+        self._stage = self._build_stage()
+        self._changed = True
+        ev.append(msg)
 
-    def _on_resolved(self, name, r: Resolution):
-        if name == "containers_settled" and r.value == "reenter_wait_settle":
-            self.phase = "wait_settle"
-            self.phase_steps = 0
-            self.still_streak = 0
-            self._cur_stage = self._build_stage()
-            self._changed = True
-            self._premise_rebuilt = True
-        elif name == "target_present" and isinstance(r.value, list) and len(r.value) == 2:
-            self.target_xy = np.asarray(r.value, dtype=float)
-            self._cur_stage = self._build_stage()
-            self._changed = True
-            self._premise_rebuilt = True
+    def _refresh_container_positions(self, o) -> bool:
+        """Re-detect all containers on the live front frame (only when arm is high and not occluding)."""
+        if o.p[2] < 0.165:
+            return False
+        try:
+            fr = geo.frame_from_obs(o, cam="front")
+            dets = _detect_containers(fr)
+            if not dets:
+                return False
+            updated = False
+            for cid, old_xy in list(self.all_containers.items()):
+                best = min(dets, key=lambda d: float(np.linalg.norm(np.asarray(d.xy, dtype=float) + HANDLE_XY_BIAS - old_xy)))
+                new_xy = np.asarray(best.xy, dtype=float) + HANDLE_XY_BIAS
+                if float(np.linalg.norm(new_xy - old_xy)) < 0.030:
+                    self.all_containers[cid] = new_xy
+                    updated = True
+            tgt = self._current_target()
+            if tgt is not None and tgt["id"] in self.all_containers:
+                cand = self.all_containers[tgt["id"]]
+                if float(np.linalg.norm(cand - tgt["init_xy"])) < 0.028:
+                    tgt["anchor_xy"] = cand.copy()
+                    tgt["xy"] = tgt["anchor_xy"].copy()
+            return updated
+        except Exception:          # noqa: BLE001
+            return False
+
+    def _refine_xy_from_wrist(self, o) -> bool:
+        """Use wrist depth+extrinsic (with robot masking) to refine handle XY, bounded to anchor_xy."""
+        if o.wrist_depth is None or o.wrist_extrinsic is None:
+            return False
+        tgt = self._current_target()
+        if tgt is None:
+            return False
+        try:
+            K = o.wrist_K
+            P = geo.backproject(o.wrist_depth, o.wrist_extrinsic, K)
+            valid = np.isfinite(P).all(-1)
+            # Exclude robot gripper/fingers from wrist depth!
+            rmask = geo.robot_mask(P, o.q, o.p, o.finger, margin=0.025)
+            valid &= ~rmask
+            anchor = tgt["anchor_xy"]
+            near = valid & (np.linalg.norm(P[..., :2] - anchor, axis=-1) < 0.042) & (P[..., 2] > 0.055) & (P[..., 2] < 0.088)
+            if int(near.sum()) < 40:
+                return False
+            pts = P[near]
+            z_thr = float(np.percentile(pts[:, 2], 70))
+            handle_pts = pts[pts[:, 2] >= z_thr]
+            if len(handle_pts) < 15:
+                return False
+            hxy = np.median(handle_pts[:, :2], axis=0).astype(float)
+            shift = float(np.linalg.norm(hxy - anchor))
+            if 0.002 < shift < 0.014:
+                tgt["xy"] = hxy
+                self._stage = self._build_stage()
+                self.log(f"  vus wrist refine: shifted target {tgt['color']} by {shift*100:.1f}cm -> ({hxy[0]:+.3f},{hxy[1]:+.3f})")
+                return True
+        except Exception:          # noqa: BLE001
+            pass
+        return False
+
+    def _set_home_yaw(self, yaw_rad: float):
+        if self._base_home_quat is not None and hasattr(self.ctx.episode, "home_quat"):
+            self.ctx.episode.home_quat = _rot_z_quat(self._base_home_quat, yaw_rad)
+
+    def _queue_contact_grasp(self, o, xy: np.ndarray, offset: np.ndarray, yaw_rad: float = 0.0):
+        """Deterministic top-down contact grasp + vertical lift forced primitive with target wrist yaw."""
+        self._set_home_yaw(yaw_rad)
+        tx, ty = float(xy[0] + offset[0]), float(xy[1] + offset[1])
+        p0 = o.p.copy()
+        pts, grips = [], []
+        # 1. Align above handle at z=0.145 with open gripper (enough steps for 2 deg/step yaw slerp)
+        need_yaw_steps = int(np.ceil(abs(np.rad2deg(yaw_rad)) / 2.0)) + 2
+        p_above = np.array([tx, ty, max(0.145, min(p0[2], 0.19))], dtype=float)
+        seg1 = _interp_pts(p0, p_above, step=0.012, min_steps=max(4, need_yaw_steps - 8))
+        pts.extend(seg1)
+        grips.extend([1.0] * len(seg1))
+        # 2. Descend smoothly to GRASP_Z with open gripper (completes any remaining yaw rotation)
+        p_grasp = np.array([tx, ty, GRASP_Z], dtype=float)
+        seg2 = _interp_pts(p_above, p_grasp, step=0.008, min_steps=10)
+        pts.extend(seg2)
+        grips.extend([1.0] * len(seg2))
+        # 3. Close gripper on handle (hold 10 steps for solid contact)
+        for _ in range(10):
+            pts.append(p_grasp.copy())
+            grips.append(-1.0)
+        # 4. Lift straight up to LIFT_Z with closed gripper
+        p_lift = np.array([tx, ty, LIFT_Z], dtype=float)
+        seg3 = _interp_pts(p_grasp, p_lift, step=0.010, min_steps=12)
+        pts.extend(seg3)
+        grips.extend([-1.0] * len(seg3))
+        self._pending_forced = {
+            "name": f"vus contact grasp yaw={np.rad2deg(yaw_rad):+.0f}deg",
+            "points": pts,
+            "grippers": grips,
+        }
+
+    def _queue_vertical_lift(self, o):
+        """Lift an already-grasped container straight up to LIFT_Z."""
+        p0 = o.p.copy()
+        p_lift = np.array([p0[0], p0[1], LIFT_Z], dtype=float)
+        seg = _interp_pts(p0, p_lift, step=0.010, min_steps=6)
+        self._pending_forced = {"name": "vus lift grasped container", "points": seg, "grippers": [-1.0] * len(seg)}
+
+    def _queue_putdown_and_retreat(self, o, xy: np.ndarray):
+        """Lower container straight down, release cleanly, and lift away."""
+        p0 = o.p.copy()
+        pts, grips = [], []
+        # 1. Lower to PUTDOWN_Z while holding closed
+        p_down = np.array([xy[0], xy[1], PUTDOWN_Z], dtype=float)
+        seg1 = _interp_pts(p0, p_down, step=0.010, min_steps=8)
+        pts.extend(seg1)
+        grips.extend([-1.0] * len(seg1))
+        # 2. Open gripper for 8 steps
+        for _ in range(8):
+            pts.append(p_down.copy())
+            grips.append(1.0)
+        # 3. Retreat straight up to TRANSIT_Z
+        p_up = np.array([xy[0], xy[1], TRANSIT_Z], dtype=float)
+        seg2 = _interp_pts(p_down, p_up, step=0.012, min_steps=8)
+        pts.extend(seg2)
+        grips.extend([1.0] * len(seg2))
+        self._pending_forced = {"name": "vus putdown and retreat", "points": pts, "grippers": grips}
+
+    def _queue_retreat_open(self, o, xy: np.ndarray):
+        """Open gripper and retreat up to APPROACH_Z before retrying."""
+        p0 = o.p.copy()
+        pts, grips = [], []
+        for _ in range(4):
+            pts.append(p0.copy())
+            grips.append(1.0)
+        p_up = np.array([xy[0], xy[1], APPROACH_Z], dtype=float)
+        seg = _interp_pts(p0, p_up, step=0.012, min_steps=6)
+        pts.extend(seg)
+        grips.extend([1.0] * len(seg))
+        self._pending_forced = {"name": "vus retreat for retry", "points": pts, "grippers": grips}
 
     # ---- runtime interface
     def stage(self) -> Stage:
-        return self._cur_stage
+        return self._stage
 
     def stage_changed(self) -> bool:
         c, self._changed = self._changed, False
         return c
 
+    def forced_plan(self, o):
+        if self._pending_forced is not None:
+            plan = self._pending_forced
+            self._pending_forced = None
+            return plan
+        return None
+
     def gripper(self, o, cmd: float) -> float:
-        """Enforce gripper state on non-grasp channel stages; NEVER override gripper during policy grasp!"""
-        if self.phase == "grasp":
-            return cmd
-        if self.phase in ("lift", "putdown_descend"):
+        if self.phase == "lift_hold" or self.phase == "done":
             return -1.0
-        return 1.0
+        if self.phase == "approach":
+            return 1.0
+        return cmd
 
     def update(self, o) -> list[str]:
         ev: list[str] = []
-        self._live_steps += 1
-        self.phase_steps += 1
-        tz = float(self.tracker.table_z)
-        ctop = float(self.tracker.cont_top)
-        self._last_eef_xy = np.asarray(o.p[:2], dtype=float).copy()
-
-        # Update tracker during wait_settle (unobstructed overhead view!) or dynamic_mode;
-        # after settle, use read-only unobstructed background-motion check so arm shadows never corrupt tracks!
-        if self.phase == "wait_settle" or (self.dynamic_mode and self.phase in ("approach", "retreat") and float(o.p[2]) >= 0.145):
-            info = self.tracker.step_frame(
-                self._src_base + self._live_steps,
-                o.depth, o.extrinsic,
-                getattr(o, "wrist_depth", None), getattr(o, "wrist_extrinsic", None),
-                eef_p=o.p, record_history=False,
-            )
-            self.last_max_move = float(info["max_move"])
-            self.last_med_move = float(info["med_move"])
-            self.last_moved_cnt = int(info.get("moved_cnt", 0))
-            self.last_max_win_disp = float(info.get("max_win_disp", 0.0))
-            self.last_moved_win_cnt = int(info.get("moved_win_cnt", 0))
-            self.last_bg_moved_cnt = 0
-        elif self.phase in ("approach", "retreat", "reposition") and (float(o.p[2]) - tz) >= 0.165:
-            self.last_max_move = 0.0
-            self.last_med_move = 0.0
-            self.last_moved_cnt = 0
-            self.last_max_win_disp = 0.0
-            self.last_moved_win_cnt = 0
-            self.last_bg_moved_cnt = vp.count_unobstructed_bg_moves(
-                self.tracker, o.depth, o.extrinsic,
-                getattr(o, "wrist_depth", None), getattr(o, "wrist_extrinsic", None),
-                arm_xy=o.p,
-            )
-        else:
-            self.last_max_move = 0.0
-            self.last_med_move = 0.0
-            self.last_moved_cnt = 0
-            self.last_max_win_disp = 0.0
-            self.last_moved_win_cnt = 0
-            self.last_bg_moved_cnt = 0
-
+        self._phase_step += 1
         self.monitor.update(o, o.step)
-        if self._premise_rebuilt:
-            self._premise_rebuilt = False
-            ev.append("premise resolved -> rebuilt stage")
+
+        tgt = self._current_target()
+        if tgt is None or self.phase == "done":
             return ev
 
-        if not self.pick_plan or self.pick_idx >= len(self.pick_plan):
-            return ev
+        xy = tgt["xy"]
+        d_xy = float(np.linalg.norm(o.p[:2] - xy))
+        holding = FINGER_HOLD_MIN < o.finger < FINGER_HOLD_MAX
 
-        tid = self.current_tid()
-        col = self.current_color()
-        xy_err = float(np.linalg.norm(o.p[:2] - self._cur_stage.goal[:2]))
-
-        # ---- 1. WAIT_SETTLE
-        if self.phase == "wait_settle":
-            self.wait_total_steps += 1
-            if self.last_max_move < 0.0018 and self.last_max_win_disp < 0.007:
-                self.still_streak += 1
-            else:
-                self.still_streak = 0
-            settle_cap = min(240, max(45, self.step_limit - self.reserve))
-            settled_now = (self.phase_steps >= 10 and self.still_streak >= 6 and self.last_max_win_disp < 0.007)
-            if settled_now or self.wait_total_steps >= settle_cap:
-                if not settled_now:
-                    self.dynamic_mode = True
-                    ev.append(f"settle cap {settle_cap} reached; entering dynamic mode")
-                else:
-                    self.settle_step = int(o.step)
-                # Re-order remaining picks using exact settled coordinates
-                rem_groups = []
-                for g in self.pick_groups:
-                    rem_tids = [t for t in g["tids"] if t not in self.picked_tids]
-                    if rem_tids:
-                        rem_groups.append({"color": g["color"], "pick_all": g.get("pick_all", False), "tids": rem_tids})
-                if rem_groups and self.pick_idx == 0:
-                    self.pick_plan = self._build_flat_plan(ref_xy=o.p[:2])
-                self._fit_settled_obbs(o)
-                tid = self.current_tid()
-                col = self.current_color()
-                xy_s = self.track_obb_xy.get(tid, self.tracker.tracks[tid].xy if (tid is not None and tid in self.tracker.tracks) else np.zeros(2))
-                self._set_phase(
-                    "approach", ev,
-                    f"settled at step {o.step} (still={self.still_streak}, wait={self.wait_total_steps}); "
-                    f"target[{self.pick_idx}] tid={tid} {col} at ({xy_s[0]:+.3f},{xy_s[1]:+.3f})",
-                )
-            return ev
-
-        # ---- 2. APPROACH
         if self.phase == "approach":
-            # Closed-loop re-centering if OBB wasn't fitted at settle (or in dynamic mode)
-            if tid in self.tracker.tracks and (tid not in self.track_obb_xy or self.dynamic_mode) and float(o.p[2]) >= 0.145:
-                new_xy = self.tracker.tracks[tid].xy
-                if float(np.linalg.norm(new_xy - self.target_xy)) > 0.006:
-                    self.target_xy = new_xy.copy()
-                    self._cur_stage = self._build_stage()
-            approach_z = max(0.135, ctop + 0.064)
-            moving_now = (self.last_moved_win_cnt >= 2 or self.last_max_win_disp > 0.012 or self.last_bg_moved_cnt >= 2)
-            if not moving_now and ((xy_err < 0.014 and abs(float(o.p[2]) - approach_z) < 0.020) or (self.phase_steps >= 50 and xy_err < 0.022 and float(o.p[2]) < 0.18)):
-                self._set_phase("grasp", ev, f"approach done -> grasp[{self.pick_idx}] {col} at ({self.target_xy[0]:+.3f},{self.target_xy[1]:+.3f})")
+            if (
+                self._pending_forced is None
+                and self._phase_step >= 4
+                and d_xy < 0.028
+                and 0.145 <= o.p[2] <= 0.220
+                and o.finger >= 0.032
+            ):
+                n_fail = self._retry.count(tgt["color"])
+                if n_fail == 0 and not self._did_wrist_refine:
+                    self._did_wrist_refine = True
+                    self._refine_xy_from_wrist(o)
+                    self._set_home_yaw(0.0)
+                elif n_fail >= 1:
+                    # Retry schedule:
+                    #   1: +45 deg forced grasp (directly solves 45-deg diamond containers!)
+                    #   2: 0 deg forced grasp (axis-aligned fallback)
+                    #   3: pi0.5 policy retry
+                    #   4+: cycle (+45, +22.5, -22.5, 0) deg with small XY offsets
+                    if n_fail == 1:
+                        self._queue_contact_grasp(o, tgt["anchor_xy"], self.RETRY_OFFSETS[0], yaw_rad=np.deg2rad(45.0))
+                    elif n_fail == 2:
+                        self._queue_contact_grasp(o, tgt["anchor_xy"], self.RETRY_OFFSETS[0], yaw_rad=0.0)
+                    elif n_fail == 3:
+                        self._set_home_yaw(0.0)
+                    else:
+                        yaws = (45.0, 22.5, -22.5, 0.0)
+                        yaw = np.deg2rad(yaws[(n_fail - 4) % len(yaws)])
+                        off = self.RETRY_OFFSETS[(n_fail - 3) % len(self.RETRY_OFFSETS)]
+                        self._queue_contact_grasp(o, tgt["anchor_xy"], off, yaw_rad=yaw)
+                self._set_phase("grasp", ev, f"approach_{self.t_idx} done (d_xy={d_xy*100:.1f}cm, fails={n_fail})")
             return ev
 
-        # ---- 3. PREGRASP_LOWER (open-gripper hover assist)
-        if self.phase == "pregrasp_lower":
-            pg_tol = tz + ((ctop + 0.002) if self.offset_idx >= 1 else (ctop + 0.008))
-            if (xy_err < 0.015 and float(o.p[2]) <= pg_tol) or self.phase_steps >= 28:
-                self._set_phase("grasp", ev, f"pregrasp_lower done (z={o.p[2]:.3f}) -> grasp[{self.pick_idx}]")
-            return ev
-
-        # ---- 4. GRASP (policy-owned contact closure!)
         if self.phase == "grasp":
-            # Confirm solid container grasp across both narrow upper rim (~0.018m) and wider lower body (~0.028m)!
-            df = abs(float(o.finger) - float(self._prev_finger))
-            self._prev_finger = float(o.finger)
-            z_rel = float(o.p[2]) - tz
-            self._grasp_min_z = min(self._grasp_min_z, z_rel)
-            z_min_bin = max(0.042, ctop - 0.032)
-            if 0.008 < float(o.finger) < 0.033 and df < 0.0022 and float(o.cmd_gripper) < 0.0 and z_min_bin <= z_rel < ctop + 0.055:
-                self.grasp_confirm_streak += 1
+            # Track holding vs closed-on-air
+            if holding:
+                self._hold_steps += 1
+                self._air_close_steps = 0
+            elif o.cmd_gripper < 0 and o.finger <= FINGER_HOLD_MIN:
+                self._air_close_steps += 1
+                self._hold_steps = 0
             else:
-                self.grasp_confirm_streak = 0
+                self._hold_steps = 0
+                self._air_close_steps = 0
 
-            # Also confirm immediately if policy closed on container (not bare cube) and is already lifting it upward
-            if 0.008 < float(o.finger) < 0.034 and float(o.cmd_gripper) < 0.0 and z_rel >= z_min_bin and (z_rel - self._grasp_min_z) >= 0.014:
-                self._grasp_lift_streak += 1
-            else:
-                self._grasp_lift_streak = 0
-
-            if self.grasp_confirm_streak >= 4 or self._grasp_lift_streak >= 2:
-                self._set_phase("lift", ev, f"grasp confirmed (f={o.finger:.4f}, z={o.p[2]:.3f}) -> lift[{self.pick_idx}] {col}")
+            # 1. Grasp + lift confirmed!
+            if holding and o.p[2] >= 0.175:
+                self._grasp_origin_xy = o.p[:2].copy()
+                self._retry.success(tgt["color"])
+                if o.p[2] < 0.200:
+                    self._queue_vertical_lift(o)
+                self._set_phase("lift_hold", ev, f"grasp_{self.t_idx} lifted (z={o.p[2]*100:.1f}cm f={o.finger*1000:.1f}mm)")
                 return ev
 
-            # Reject bare-cube closure at table level (z_rel < z_min_bin) so we never lift an exposed cube instead of the container!
-            if 0.008 < float(o.finger) < 0.025 and float(o.cmd_gripper) < 0.0 and z_rel < z_min_bin:
-                self.bare_cube_streak += 1
-            else:
-                self.bare_cube_streak = 0
-            if self.bare_cube_streak >= 4:
-                self.fc.fail(f"pick_{self.pick_idx}_{tid}", approach=f"off_{self.offset_idx}", why=f"bare-cube grasp z={z_rel:.3f}")
-                self.offset_idx += 1
-                self._set_phase("reposition", ev, f"bare-cube grasp (z={z_rel:.3f}, f={o.finger:.4f}) -> reposition off={self.offset_idx}")
+            # 2. Holding on table / mid-air but not yet lifted -> assist with vertical lift
+            if self._hold_steps >= 10 and o.p[2] < 0.165 and self._pending_forced is None:
+                self._grasp_origin_xy = o.p[:2].copy()
+                self._queue_vertical_lift(o)
+                self._set_phase("lift_hold", ev, f"grasp_{self.t_idx} holding -> forced lift")
                 return ev
 
-            # Detect empty closure (fingers closed on air)
-            if float(o.finger) <= 0.008 and float(o.cmd_gripper) < 0.0:
-                self.empty_close_streak += 1
-            else:
-                self.empty_close_streak = 0
-            if self.empty_close_streak >= 4:
-                self.fc.fail(f"pick_{self.pick_idx}_{tid}", approach=f"off_{self.offset_idx}", why=f"empty close f={o.finger:.4f}")
-                self.offset_idx += 1
-                self._set_phase("reposition", ev, f"empty grasp (f={o.finger:.4f}) -> reposition off={self.offset_idx}")
-                return ev
-
-            # Hover assist: policy hovering above container with open gripper -> pre-position open gripper closer
-            if not self.hover_assisted and self.phase_steps >= 16 and z_rel > ctop + 0.020 and float(o.finger) > 0.034:
-                self.hover_assisted = True
-                self._set_phase("pregrasp_lower", ev, f"policy hovering at z={o.p[2]:.3f} -> open-gripper pregrasp_lower")
-                return ev
-
-            # Timeout inside grasp
-            if self.phase_steps >= 52:
-                self.fc.fail(f"pick_{self.pick_idx}_{tid}", approach=f"off_{self.offset_idx}", why="grasp stage timeout")
-                self.offset_idx += 1
-                self._set_phase("reposition", ev, f"grasp timeout -> reposition off={self.offset_idx}")
-                return ev
+            # 3. Missed grasp (closed on air) or stalled -> retry (never abort while actively holding!)
+            if (not holding) and (self._air_close_steps >= 8 or self._phase_step >= 130):
+                why = "closed on air" if self._air_close_steps >= 8 else f"stalled {self._phase_step} steps"
+                act = self._retry.fail(tgt["color"], approach=f"try_{self._retry.count(tgt['color'])}", why=why)
+                self._refresh_container_positions(o)
+                if act == "reperceive" and not self._vlm_offline and self.sheet.calls < self.sheet.max_calls:
+                    fr = geo.frame_from_obs(o, cam="front")
+                    dets = _detect_containers(fr)
+                    for i, d in enumerate(dets, start=1):
+                        d.id = i
+                    if dets:
+                        q = f"Which numbered white container hides the {tgt['color']} cube? Grasp failed; verify target."
+                        ans = self.sheet.ask(
+                            q, candidates=dets, current=o.rgb, keys=self.track_info["key_frames"],
+                            hint=f"current target at ({tgt['anchor_xy'][0]:+.3f},{tgt['anchor_xy'][1]:+.3f})",
+                            n_answers=1, tag=f"retry_{tgt['color']}",
+                        )
+                        if not ans.ok and ("HTTP 503" in ans.reason or "Connection" in ans.reason):
+                            self._vlm_offline = True
+                        elif ans.ok and ans.ids and ans.confidence == "high":
+                            chosen = next((d for d in dets if d.id == int(ans.ids[0])), None)
+                            if chosen is not None:
+                                tgt["anchor_xy"] = np.asarray(chosen.xy, dtype=float) + HANDLE_XY_BIAS
+                                tgt["xy"] = tgt["anchor_xy"].copy()
+                                ev.append(f"VLM retry updated target {tgt['color']} -> ({tgt['xy'][0]:+.3f},{tgt['xy'][1]:+.3f})")
+                self._set_home_yaw(0.0)
+                self._queue_retreat_open(o, tgt["anchor_xy"])
+                self._set_phase("approach", ev, f"grasp_{self.t_idx} retry ({why})")
             return ev
 
-        # ---- 5. REPOSITION (retreat open after failed grasp, re-perceive target, then re-approach)
-        if self.phase == "reposition":
-            if ((float(o.p[2]) - tz) >= 0.175 and float(o.finger) >= 0.034) or self.phase_steps >= 22:
-                refit = self._refit_target_obb(o, tid)
-                msg = f"reposition complete (refit={refit}, xy=({self.target_xy[0]:+.3f},{self.target_xy[1]:+.3f})) -> retry approach[{self.pick_idx}]"
-                self._set_phase("approach", ev, msg)
-            return ev
-
-        # ---- 6. LIFT
-        if self.phase == "lift":
-            if float(o.finger) <= 0.008:
-                self.slip_streak += 1
-            else:
-                self.slip_streak = 0
-            if self.slip_streak >= 3:
-                self.fc.fail(f"pick_{self.pick_idx}_{tid}", approach=f"off_{self.offset_idx}", why=f"slip during lift f={o.finger:.4f}")
-                self.offset_idx += 1
-                self._set_phase("reposition", ev, f"container slipped during lift -> reposition")
+        if self.phase == "lift_hold":
+            # Check for slip/drop while lifting
+            if o.finger <= FINGER_HOLD_MIN and self._phase_step >= 6:
+                self._retry.fail(tgt["color"], approach="lift_slip", why="container slipped during lift")
+                self._refresh_container_positions(o)
+                self._queue_retreat_open(o, tgt["xy"])
+                self._set_phase("approach", ev, f"lift_hold_{self.t_idx} slipped -> retry")
                 return ev
 
-            z_rel = float(o.p[2]) - tz
-            lift_hi = max(0.192, ctop + 0.118)
-            lift_ok = max(0.182, ctop + 0.108)
-            if z_rel >= lift_hi:
-                self.lift_hold_streak += 2
-            elif z_rel >= lift_ok:
-                self.lift_hold_streak += 1
-            else:
-                self.lift_hold_streak = 0
-
-            is_last = (self.pick_idx == len(self.pick_plan) - 1)
-            if self.lift_hold_streak >= 4 and not is_last:
-                self.picked_tids.add(tid)
-                self._set_phase("putdown_descend", ev, f"lift[{self.pick_idx}] {col} reached z={o.p[2]:.3f} -> putdown")
-            elif is_last and self.lift_hold_streak >= 22:
-                # Episode hasn't terminated yet despite holding high; could be false grasp -> retry cleanly
-                self.fc.fail(f"pick_{self.pick_idx}_{tid}", approach=f"off_{self.offset_idx}", why="final lift did not terminate")
-                self.offset_idx += 1
-                self._set_phase("reposition", ev, "final lift did not terminate -> retry")
+            if o.p[2] >= 0.195 and holding:
+                self._lifted_hold_steps += 1
+                if self.t_idx + 1 < len(self.targets) and self._lifted_hold_steps >= 6:
+                    # Subgoal 1 satisfied; put container 1 cleanly back down before moving to target 2
+                    oxy = self._grasp_origin_xy if self._grasp_origin_xy is not None else tgt["xy"]
+                    self._queue_putdown_and_retreat(o, oxy)
+                    self._set_phase("putdown", ev, f"subgoal_{self.t_idx} done -> putdown")
+            elif self._phase_step >= 25 and o.p[2] < 0.195 and holding and self._pending_forced is None:
+                self._queue_vertical_lift(o)
+                ev.append(f"lift_hold_{self.t_idx} re-lift")
             return ev
 
-        # ---- 7. PUTDOWN_DESCEND
-        if self.phase == "putdown_descend":
-            z_rel = float(o.p[2]) - tz
-            if z_rel <= ctop + 0.012 or (self.phase_steps >= 22 and z_rel <= ctop + 0.025):
-                self._set_phase("putdown_release", ev, f"putdown reached z={o.p[2]:.3f} -> release")
-            return ev
-
-        # ---- 8. PUTDOWN_RELEASE
-        if self.phase == "putdown_release":
-            if float(o.finger) >= 0.036:
-                self.release_open_streak += 1
-            else:
-                self.release_open_streak = 0
-            if self.release_open_streak >= 3 or self.phase_steps >= 10:
-                self._set_phase("retreat", ev, f"released (f={o.finger:.4f}) -> retreat")
-            return ev
-
-        # ---- 9. RETREAT
-        if self.phase == "retreat":
-            if (float(o.p[2]) - tz) >= max(0.185, ctop + 0.111) or self.phase_steps >= 22:
-                self.pick_idx += 1
-                self.offset_idx = 0
-                if self.pick_idx < len(self.pick_plan):
-                    nxt_tid, nxt_col = self.pick_plan[self.pick_idx]
-                    nxt_xy = self.tracker.tracks[nxt_tid].xy
-                    self._set_phase(
-                        "approach", ev,
-                        f"retreat done -> next target[{self.pick_idx}] tid={nxt_tid} {nxt_col} at ({nxt_xy[0]:+.3f},{nxt_xy[1]:+.3f})",
-                    )
+        if self.phase == "putdown":
+            if o.p[2] >= 0.190 and o.finger >= 0.034 and self._phase_step >= 12:
+                self._set_home_yaw(0.0)
+                self.t_idx += 1
+                self._refresh_container_positions(o)
+                if self.t_idx < len(self.targets):
+                    self._set_phase("approach", ev, f"putdown done -> next target {self.targets[self.t_idx]['color']}")
                 else:
-                    ev.append("all planned picks completed")
+                    self._set_phase("done", ev, "all targets done")
+            elif self._phase_step >= 65:
+                # Safety escape if putdown somehow stalled
+                self.t_idx += 1
+                self._refresh_container_positions(o)
+                self._set_phase("approach" if self.t_idx < len(self.targets) else "done", ev, "putdown timeout -> advance")
             return ev
 
         return ev
 
     def ledger(self) -> dict:
-        target_tids = [t for t, _ in self.pick_plan]
         return {
-            "phase": self.phase,
-            "stage": self._cur_stage.name if self._cur_stage else None,
-            "pick_idx": self.pick_idx,
-            "pick_plan": [(int(t), c) for t, c in self.pick_plan],
-            "settle_step": self.settle_step,
-            "dynamic_mode": self.dynamic_mode,
-            "tracker_health": self.tracker.health(target_tids),
-            "retries": self.fc.summary(),
-            "ladder": self.ladder.counts(),
+            "stage": self.stage().name,
+            "t_idx": self.t_idx,
+            "targets": [{"color": t["color"], "id": t["id"], "xy": [round(float(x), 4) for x in t["xy"]]}
+                        for t in self.targets],
+            "tracking": {
+                "T": self.track_info["T"],
+                "t_unmask": self.track_info["t_unmask"],
+                "t_cover": self.track_info["t_cover"],
+                "n_cont": self.track_info["n_cont"],
+                "min_pair_dist": self.track_info["min_pair_dist"],
+                "max_step_disp": self.track_info["max_step_disp"],
+                "n_missed": self.track_info["n_missed"],
+            },
+            "vlm": self.vlm_meta,
+            "vlm_stats": self.sheet.stats(),
+            "retry": self._retry.summary(),
             "premises": self.monitor.ledger(),
-            "meta": self.meta_summary,
         }
 
 
-# ---------------------------------------------------------------------------------------------------------
-# Video loading & build_plus(ctx)
-# ---------------------------------------------------------------------------------------------------------
-def load_video_data(ctx) -> dict:
-    """Load conditioning video + reset frame from dump/ep0/demo.npz (+ demo_wrist.npz if available)."""
-    d = Path(ctx.dump)
-    npz = np.load(d / "demo.npz")
-    front_rgb = npz["rgb"]
-    front_depth = npz["depth"]
-    eef = npz["eef"]
-    gripper = npz["gripper"]
-    joints = npz["joints"]
-    src_index = npz["src_index"] if "src_index" in npz else np.arange(len(front_rgb))
-    n = len(front_rgb)
+def build_plus(ctx) -> VusField:
+    """Build the VideoUnmaskSwap field from the conditioning video and reset observation."""
+    goal_colors = parse_goal_colors(ctx.instruction)
+    ctx.log(f"vus build_plus: goal_colors={goal_colors} instruction={ctx.instruction!r}")
 
-    ext0 = np.asarray(ctx.reset["extrinsic"], dtype=np.float32)
-    front_ext = np.repeat(ext0[None, :, :], n, axis=0)
-    front_K = ctx.reset.get("intrinsics")
-
-    wrist_rgb = wrist_depth = wrist_ext = wrist_K = None
-    wp = d / "demo_wrist.npz"
-    if wp.exists():
-        wnpz = np.load(wp)
-        if "rgb" in wnpz and len(wnpz["rgb"]) == n:
-            wrist_rgb = wnpz["rgb"]
-        if "depth" in wnpz and len(wnpz["depth"]) == n:
-            wrist_depth = wnpz["depth"]
-        if "extrinsic" in wnpz and len(wnpz["extrinsic"]) == n:
-            wrist_ext = wnpz["extrinsic"]
-        if "intrinsics" in wnpz:
-            wrist_K = wnpz["intrinsics"]
-        if "front_extrinsic" in wnpz and len(wnpz["front_extrinsic"]) == n:
-            front_ext = wnpz["front_extrinsic"]
-        if "front_intrinsics" in wnpz:
-            front_K = wnpz["front_intrinsics"]
-
-    finger = gripper[:, 0] if gripper.ndim == 2 else gripper
-    return {
-        "front_rgb": front_rgb,
-        "front_depth": front_depth,
-        "front_ext": front_ext,
-        "front_K": front_K,
-        "wrist_rgb": wrist_rgb,
-        "wrist_depth": wrist_depth,
-        "wrist_ext": wrist_ext,
-        "wrist_K": wrist_K,
-        "eef": eef,
-        "joints": joints,
-        "finger": finger,
-        "src_index": src_index,
-    }
-
-
-def build_plus(ctx) -> VideoUnmaskSwapField:
-    """Compile VideoUnmaskSwap from conditioning video (front+wrist), evidence checks, and high-effort VLM."""
-    log = ctx.log
-    ladder = FallbackLadder(log=log)
-    variant = os.environ.get("COMPASS_VARIANT", "plus").strip().lower()
-    vlm_enabled = (
-        bool(ctx.opts.get("vlm_enabled", True))
-        and os.environ.get("COMPASS_VUS_VLM_OFF", "0") != "1"
-        and variant not in ("vlm_off", "novlm", "tracker_only")
-    )
-    force_vlm_var = variant in ("vlm_force", "vlm_on_force")
-    cache_dir = Path(ctx.out) / "looks"
-
-    video_data = load_video_data(ctx)
-    has_wrist = video_data["wrist_depth"] is not None
-    log(f"vus build_plus: frames={len(video_data['front_rgb'])}, has_wrist={has_wrist}, vlm={vlm_enabled}")
-
-    # 1. Deterministic instruction parsing + multi-view unmask/cover detection
-    parsed_groups, parse_uncertain, parse_reasons = vp.parse_instruction(ctx.instruction)
-    unmask_info = vp.find_unmask_and_cover(video_data, log=log)
-    cubes: list[vp.CubeDetection] = unmask_info["cubes"]
-
-    # Map deterministic parsed groups to cube IDs
-    det_groups = []
-    missing_colors = []
-    for pg_spec in parsed_groups:
-        cids = [c.cid for c in cubes if c.color == pg_spec.color]
-        if not cids:
-            missing_colors.append(pg_spec.color)
-        det_groups.append({"color": pg_spec.color, "pick_all": pg_spec.pick_all, "cube_ids": cids})
-
-    # 2. Evidence self-checks on initial unmask binding
-    needed_cols = [g.color for g in parsed_groups]
-    cube_objs_for_ec = [{"colour": {"name": c.color}} for c in cubes]
-    ev_bind = ec.Evidence(
-        det_groups,
-        ec.count_plausible(len(cubes), lo=max(1, len(parsed_groups)), hi=18, what="unmasked cubes"),
-        ec.colours_found(cube_objs_for_ec, needed_cols) if needed_cols else (False, ["no colors parsed"]),
-        (not parse_uncertain, parse_reasons),
-        (not unmask_info["lighting_unusual"], [] if not unmask_info["lighting_unusual"] else ["unusual lighting on unmask frame"]),
-        (not unmask_info["color_disagree"], [] if not unmask_info["color_disagree"] else ["raw vs white-balanced cube color disagreement"]),
-        (unmask_info["min_color_margin"] >= 0.35, [] if unmask_info["min_color_margin"] >= 0.35 else [f"low color margin {unmask_info['min_color_margin']:.2f}"]),
+    track_info = _track_video(ctx)
+    ctx.log(
+        f"vus track: T={track_info['T']} t_unmask={track_info['t_unmask']} t_cover={track_info['t_cover']} "
+        f"n_cont={track_info['n_cont']} min_pair={track_info['min_pair_dist']} "
+        f"max_disp={track_info['max_step_disp']} missed={track_info['n_missed']} "
+        f"map={track_info['color_to_final_id']}"
     )
 
-    # 3. Proactive High-Effort VLM Verification on unmask binding (COMPASS2-High Section 4)
-    has_non_rgb = any(c.color not in ("red", "green", "blue") for c in cubes)
-    proactive_reasons = []
-    if len(cubes) >= 5:
-        proactive_reasons.append(f"cluttered_scene(n={len(cubes)})")
-    if len(unmask_info["tall_boxes"]) > 0:
-        proactive_reasons.append(f"tall_occluder(n={len(unmask_info['tall_boxes'])})")
-    if has_non_rgb:
-        proactive_reasons.append("non_rgb_colors")
-    if ctx.opts.get("force_vlm_bind", False) or force_vlm_var:
-        proactive_reasons.append("force_vlm_bind")
+    sheet = AnswerSheet(
+        model=os.environ.get("COMPILE_MODEL", "gpt-6.1-sol"),
+        effort="high",
+        max_calls=int(ctx.opts.get("max_model_calls", 4)),
+        timeout=90,
+        retries=0,
+        cache_dir=ctx.out / "vlm_cache",
+        log=ctx.log,
+    )
+    color_to_id, vlm_meta = _maybe_verify_with_vlm(ctx, track_info, goal_colors, sheet)
 
-    need_vlm_bind = vlm_enabled and (ev_bind.uncertain or bool(proactive_reasons))
-    vlm_bind_used = False
-    chosen_groups = det_groups
-    vlm_color_map: dict[int, str] = {}
+    final_dets = track_info["final_dets"]
+    if not final_dets:
+        raise RuntimeError("vus: no containers detected on reset frame")
 
-    if need_vlm_bind:
-        log(f"vus unmask VLM trigger: ev_uncertain={ev_bind.uncertain} ({ev_bind.reasons}), proactive={proactive_reasons}")
-        # Use FallbackLadder (needs_memory=True) with proactive trigger
-        vlm_out = vp.verify_unmask_binding_vlm(
-            ctx.instruction, video_data, unmask_info,
-            calls_list=ctx.calls, max_calls=ctx.max_calls, cache_dir=cache_dir, log=log,
-        )
-        if vlm_out is not None and vlm_out.get("confidence") in ("high", "medium"):
-            vlm_bind_used = True
-            for item in vlm_out.get("cube_colors", []):
-                vlm_color_map[int(item["id"])] = vp.canon_color(item["color"])
-            chosen_groups = [
-                {"color": vp.canon_color(g["color"]), "pick_all": bool(g["pick_all"]), "cube_ids": [int(x) for x in g["cube_ids"]]}
-                for g in vlm_out["pick_groups"]
-            ]
-            # Record in ladder as model decision
-            ladder.decide(
-                "unmask_binding", needs_memory=True,
-                evidence=ec.Evidence(det_groups, (False, ev_bind.reasons + proactive_reasons)),
-                ask=lambda: Answer(ok=True, ids=[chosen_groups], confidence="high", reason="vlm_high"),
-                memory_guess=det_groups,
-            )
-            log(f"vus unmask VLM accepted: {chosen_groups}")
-        else:
-            log("vus unmask VLM unavailable/low-conf; falling back to deterministic multi-view HSV binding")
-            ladder.decide("unmask_binding", needs_memory=True, evidence=ev_bind, ask=None, memory_guess=det_groups)
-    else:
-        ladder.decide("unmask_binding", needs_memory=True, evidence=ev_bind, ask=None, memory_guess=det_groups)
+    by_id = {d.id: d for d in final_dets}
+    all_containers = {d.id: np.asarray(d.xy, dtype=float) + HANDLE_XY_BIAS for d in final_dets}
 
-    # Fill any empty group via closest color fallback so we never crash or skip a pick
-    cid_to_cube = {c.cid: c for c in cubes}
-    for g in chosen_groups:
-        if not g["cube_ids"] and cubes:
-            g["cube_ids"] = [vp.pick_best_cube_for_color(cubes, g["color"]).cid]
-        elif not g.get("pick_all", False) and len(g["cube_ids"]) > 1:
-            sub = [cid_to_cube[x] for x in g["cube_ids"] if x in cid_to_cube]
-            if sub:
-                g["cube_ids"] = [vp.pick_best_cube_for_color(sub, g["color"]).cid]
+    targets = []
+    used_ids = set()
+    for color in goal_colors:
+        cid = color_to_id.get(color)
+        if cid not in by_id:
+            # Deterministic fallback: pick first unused container
+            cid = next((d.id for d in final_dets if d.id not in used_ids), final_dets[0].id)
+            ctx.log(f"vus WARN: color {color} unmatched; falling back to container {cid}")
+        used_ids.add(cid)
+        targets.append({
+            "color": color,
+            "id": cid,
+            "xy": all_containers[cid].copy(),
+            "anchor_xy": all_containers[cid].copy(),
+            "init_xy": all_containers[cid].copy(),
+        })
 
-    # 4. Initialize and run fused front+wrist multi-view tracker across conditioning video + reset frame
-    tracker = vp.ContainerTracker(unmask_info, K_f=video_data.get("front_K"), K_w=video_data.get("wrist_K"))
-    if vlm_color_map:
-        tracker.update_colors_from_vlm(vlm_color_map)
-    tracker.track_video(video_data, cover_i=unmask_info["cover_i"])
-
-    # Map cube_ids -> track tids
-    cid_to_tid = {tr.cid: tid for tid, tr in tracker.tracks.items() if tr.cid is not None}
-    pick_groups_tids = []
-    target_tids = []
-    for g in chosen_groups:
-        tids = [cid_to_tid[cid] for cid in g["cube_ids"] if cid in cid_to_tid]
-        if tids:
-            pick_groups_tids.append({"color": g["color"], "pick_all": g.get("pick_all", False), "tids": tids})
-            target_tids.extend(tids)
-
-    # 5. Tracker health self-check + reactive/proactive dense event-window VLM verification if ambiguous!
-    th = tracker.health(target_tids)
-    ev_track = ec.Evidence(target_tids, ec.tracker_health(th, max_merges=0, max_unseen=2, keys=target_tids))
-    vlm_trace_fixes = 0
-    if vlm_enabled and ev_track.uncertain and tracker.ambiguity_events:
-        log(f"vus tracker uncertainty detected: {ev_track.reasons}; verifying ambiguous event windows via high-effort VLM")
-        # Check up to 2 most severe ambiguity windows touching target tracks
-        rel_events = [e for e in tracker.ambiguity_events if any(t in target_tids for t in e["tids"])]
-        for ev_win in rel_events[:2]:
-            focus_tids = [t for t in ev_win["tids"] if t in target_tids]
-            if not focus_tids:
-                continue
-            ftid = focus_tids[0]
-            # Only verify events where the focus target track actually lost visibility (max_unseen >= 3);
-            # never let VLM override a continuous 0-unseen 3D track during a brief close pass!
-            if tracker.tracks[ftid].max_unseen < 3:
-                continue
-            verified_tid = vp.verify_tracking_window_vlm(
-                video_data, tracker, ev_win, ftid,
-                calls_list=ctx.calls, max_calls=ctx.max_calls, cache_dir=cache_dir, log=log,
-            )
-            if verified_tid is not None and verified_tid != ftid and verified_tid in tracker.tracks:
-                log(f"vus event VLM corrected track swap: {ftid} -> {verified_tid} in window {ev_win}")
-                # Swap target assignment in pick_groups_tids
-                for g in pick_groups_tids:
-                    g["tids"] = [verified_tid if t == ftid else (ftid if t == verified_tid else t) for t in g["tids"]]
-                vlm_trace_fixes += 1
-
-    meta_summary = {
-        "n_cubes": len(cubes),
-        "n_tracks": len(tracker.tracks),
-        "n_tall": len(unmask_info["tall_boxes"]),
-        "has_wrist": has_wrist,
-        "vlm_enabled": vlm_enabled,
-        "vlm_bind_used": vlm_bind_used,
-        "vlm_trace_fixes": vlm_trace_fixes,
-        "ev_bind_ok": ev_bind.ok,
-        "ev_bind_reasons": ev_bind.reasons,
-        "ev_track_ok": ev_track.ok,
-        "ev_track_reasons": ev_track.reasons,
-        "cont_top": round(unmask_info["cont_top"], 4),
-        "single_area": round(unmask_info["single_area"], 1),
-    }
-    log(f"vus compiled plan: {pick_groups_tids} | meta={meta_summary}")
-    return VideoUnmaskSwapField(ctx, tracker, pick_groups_tids, meta_summary, ladder)
+    return VusField(ctx, targets, all_containers, track_info, sheet, vlm_meta)

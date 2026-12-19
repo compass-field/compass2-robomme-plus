@@ -424,6 +424,6 @@ def save_video(frames, path: Path, fps: int = 20):
 
 
 def make_builder(task_name: str, max_steps: int = 1300):
-    """Create the benchmark environment builder for the test split with joint-angle actions."""
-    return BenchmarkEnvBuilder(env_id=task_name, dataset="test", action_space="joint_angle", gui_render=False,
+    """Create the benchmark environment builder for the val split with joint-angle actions."""
+    return BenchmarkEnvBuilder(env_id=task_name, dataset="val", action_space="joint_angle", gui_render=False,
                                max_steps=max_steps)
